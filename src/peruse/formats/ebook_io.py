@@ -186,7 +186,9 @@ def local_image(base: Path, key: str) -> bytes:
 def image_loader(fetch: Callable[[str], bytes] | None = None) -> Callable[[str], Image.Image]:
     """Decode raster images on demand, without invoking external programs."""
 
-    def load(key: str) -> Image.Image:
+    def load(key: str, depth: int = 0) -> Image.Image:
+        if depth > 2:
+            raise BookError("This image contains a cycle of nested references.")
         try:
             if key.lower().startswith("data:image/"):
                 header, payload = key.split(",", 1)
@@ -201,13 +203,24 @@ def image_loader(fetch: Callable[[str], bytes] | None = None) -> Callable[[str],
                 raise BookError("The image is unavailable.")
             if len(data) > MAX_IMAGE:
                 raise BookError("This image is too large to display.")
+            if data[:1024].lstrip(codecs.BOM_UTF8 + b" \t\n\r").startswith(b"<"):
+                from .ebook_svg import picture
+
+                return picture(data, key, lambda ref: load(ref, depth + 1))
             with Image.open(
                 io.BytesIO(data), formats=("JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF", "AVIF")
             ) as source:
                 if source.width * source.height > 36_000_000:
                     raise BookError("This image is too large to display.")
                 return ImageOps.exif_transpose(source)
-        except (ValueError, OSError, SyntaxError, KeyError, BadZipFile, Image.DecompressionBombError) as error:
+        except (
+            ValueError,
+            OSError,
+            SyntaxError,
+            KeyError,
+            BadZipFile,
+            Image.DecompressionBombError,
+        ) as error:
             raise BookError(
                 "This image is missing, damaged, or in an unsupported format."
             ) from error

@@ -1,4 +1,5 @@
 """Document dispatch. Optional converters are local executables, never shell commands."""
+
 from __future__ import annotations
 
 import re
@@ -21,16 +22,38 @@ from .ebook_io import read as read_bytes
 
 _LAYOUT = {".pdf", ".xps", ".oxps", ".svg"}
 _OFFICE = {".docx", ".docm", ".odt", ".fodt"}
+_SLIDES = {".pptx", ".pptm", ".ppsx", ".ppsm", ".odp", ".fodp"}
 _PALM = {".mobi", ".azw", ".azw3", ".prc", ".pdb"}
 _DJVU = {".djvu", ".djv"}
-_CALIBRE = {".azw4", ".lit", ".lrf", ".pml", ".pmlz", ".rb", ".snb", ".tcr"}
+_CALIBRE = {".chm", ".azw4", ".lit", ".lrf", ".pml", ".pmlz", ".rb", ".snb", ".tcr"}
 _PANDOC = {
-    ".org": "org", ".rst": "rst", ".tex": "latex", ".latex": "latex", ".typ": "typst",
-    ".textile": "textile", ".mediawiki": "mediawiki", ".wiki": "mediawiki", ".opml": "opml",
-    ".muse": "muse", ".t2t": "t2t", ".docbook": "docbook", ".dbk": "docbook", ".ipynb": "ipynb",
+    ".org": "org",
+    ".rst": "rst",
+    ".tex": "latex",
+    ".latex": "latex",
+    ".typ": "typst",
+    ".textile": "textile",
+    ".mediawiki": "mediawiki",
+    ".wiki": "mediawiki",
+    ".opml": "opml",
+    ".muse": "muse",
+    ".t2t": "t2t",
+    ".docbook": "docbook",
+    ".dbk": "docbook",
+    ".ipynb": "ipynb",
 }
-EXTENSIONS = (doc_images.IMAGES | doc_images.COMICS | _LAYOUT | _OFFICE | _PALM | _DJVU
-              | _CALIBRE | _PANDOC.keys() | {".rtf", ".doc"})
+EXTENSIONS = (
+    doc_images.IMAGES
+    | doc_images.COMICS
+    | _LAYOUT
+    | _OFFICE
+    | _SLIDES
+    | _PALM
+    | _DJVU
+    | _CALIBRE
+    | _PANDOC.keys()
+    | {".rtf", ".doc"}
+)
 
 
 def _run(tool: str, *args: str, limit: int = MAX_XML, timeout: int = 30) -> bytes:
@@ -39,8 +62,14 @@ def _run(tool: str, *args: str, limit: int = MAX_XML, timeout: int = 30) -> byte
         raise BookError(f"Install {tool} to open this file.")
     with TemporaryFile() as out:
         try:
-            subprocess.run([exe, *args], stdin=subprocess.DEVNULL, stdout=out,
-                           stderr=subprocess.DEVNULL, timeout=timeout, check=True)
+            subprocess.run(
+                [exe, *args],
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=True,
+            )
         except subprocess.TimeoutExpired as exc:
             raise BookError(f"{tool} took too long. Try a smaller document.") from exc
         except subprocess.CalledProcessError as exc:
@@ -78,28 +107,34 @@ def _palm_header(path: Path) -> tuple[Metadata, bool, bool]:
         record = f.read(128 * 1024)
 
     def integer(offset: int) -> int:
-        return int.from_bytes(record[offset:offset + 4], "big")
+        return int.from_bytes(record[offset : offset + 4], "big")
 
     def text(data: bytes) -> str:
         encoding = "utf8" if integer(28) == 65001 else "cp1252"
         return label(data.split(b"\0", 1)[0].decode(encoding, "replace"))
 
     meta = Metadata(text(head[:32]) or path.stem)
-    encrypted = bool(int.from_bytes(record[12:14], "big"))
+    encrypted = head[60:68] == b"BOOKMOBI" and bool(int.from_bytes(record[12:14], "big"))
     if record[16:20] != b"MOBI":
         return meta, encrypted, False
     offset, length = integer(84), integer(88)
-    meta.title = text(record[offset:offset + length]) or meta.title
+    meta.title = text(record[offset : offset + length]) or meta.title
     exth = 16 + integer(20)
-    if record[exth:exth + 4] == b"EXTH":
+    if record[exth : exth + 4] == b"EXTH":
         pos = exth + 12
-        fields = {100: "author", 101: "publisher", 103: "description", 106: "date",
-                  503: "title", 524: "language"}
+        fields = {
+            100: "author",
+            101: "publisher",
+            103: "description",
+            106: "date",
+            503: "title",
+            524: "language",
+        }
         for _ in range(min(1024, integer(exth + 8))):
             key, size = integer(pos), integer(pos + 4)
             if size < 8 or pos + size > len(record):
                 break
-            if key in fields and (value := text(record[pos + 8:pos + size])):
+            if key in fields and (value := text(record[pos + 8 : pos + size])):
                 if key == 100 and meta.author:
                     value = f"{meta.author}, {value}"
                 setattr(meta, fields[key], value)
@@ -172,11 +207,11 @@ def _djvu(path: Path) -> Book:
         if text:
             try:
                 with lock:
-                    data = _run("djvutxt", f"-page={i+1}", source)
+                    data = _run("djvutxt", f"-page={i + 1}", source)
             except BookError:
                 return picture(i)
             if blocks := _paragraphs(data.decode("utf-8", "replace")):
-                return Section(f"Page {i+1}", blocks)
+                return Section(f"Page {i + 1}", blocks)
         return picture(i)
 
     def page(i: int, width: int) -> Image.Image:
@@ -184,12 +219,19 @@ def _djvu(path: Path) -> Book:
             raise IndexError(i)
         size = f"-size={min(4096, max(1, width))}x6144"
         with lock:
-            data = _run("ddjvu", "-format=ppm", f"-page={i+1}", size, source, "-", limit=MAX_IMAGE)
+            data = _run(
+                "ddjvu", "-format=ppm", f"-page={i + 1}", size, source, "-", limit=MAX_IMAGE
+            )
         with Image.open(BytesIO(data), formats=("PPM",)) as im:
             return im.convert("RGB")
 
-    return Book(Metadata(path.stem), Pages(count, read), page_toc(count),
-                image=lambda key: page(int(key), 1800), page=page)
+    return Book(
+        Metadata(path.stem),
+        Pages(count, read),
+        page_toc(count),
+        image=lambda key: page(int(key), 1800),
+        page=page,
+    )
 
 
 def metadata(path: Path) -> Metadata:
@@ -198,17 +240,27 @@ def metadata(path: Path) -> Metadata:
     try:
         if ext in _LAYOUT:
             from . import doc_layout
+
             return doc_layout.metadata(path)
         if ext in _PALM:
             return _palm_header(path)[0]
-        if ext in _OFFICE:
+        if ext in _OFFICE or ext in _SLIDES:
             from . import doc_office
+
             return doc_office.metadata(path)
         if ext == ".rtf":
             return _rtf_meta(path)
         if ext in doc_images.COMICS:
             return doc_images.metadata(path)
-    except (BookError, OSError, RuntimeError, ValueError, KeyError, BadZipFile, etree.XMLSyntaxError):
+    except (
+        BookError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        BadZipFile,
+        etree.XMLSyntaxError,
+    ):
         return Metadata(path.stem)  # Damaged files should remain discoverable.
     return Metadata(path.stem)
 
@@ -217,9 +269,15 @@ def open_book(path: Path) -> Book:
     ext = path.suffix.lower()
     if ext in _LAYOUT:
         from . import doc_layout
+
         return doc_layout.open_book(path)
+    if ext in _SLIDES:
+        from . import doc_slides
+
+        return doc_slides.open_book(path)
     if ext in _OFFICE:
         from . import doc_office
+
         return doc_office.open_book(path)
     if ext in doc_images.COMICS or ext in doc_images.IMAGES:
         return doc_images.open_book(path)
@@ -231,8 +289,17 @@ def open_book(path: Path) -> Book:
         return _calibre(path)
     if ext in _PANDOC:
         from . import ebooks
-        markup = _run("pandoc", "--sandbox", "--wrap=none", "-f", _PANDOC[ext],
-                      "-t", "html5", str(path.resolve()))
+
+        markup = _run(
+            "pandoc",
+            "--sandbox",
+            "--wrap=none",
+            "-f",
+            _PANDOC[ext],
+            "-t",
+            "html5",
+            str(path.resolve()),
+        )
         return ebooks.html_book(clean(markup.decode("utf-8", "replace")), path.stem)
     if ext == ".doc":
         data = _run("antiword", "-m", "UTF-8.txt", "-w", "0", str(path.resolve()))

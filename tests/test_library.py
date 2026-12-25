@@ -19,7 +19,7 @@ def imports(monkeypatch):
 
     def metadata(path):
         calls.append(path)
-        title = path.read_text()
+        title = path.read_text(encoding="utf-8")
         if not title:
             raise BookError("Empty book")
         return Metadata(title, "M. Reader")
@@ -37,13 +37,14 @@ def shelf(tmp_path, imports):
 
 def book(path: Path, text: str = "A book") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return path
 
 
 def test_storage_location(tmp_path, monkeypatch):
     monkeypatch.delenv("PERUSE_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setenv("XDG_DATA_HOME", "relative/path")
     with Library() as default:
         assert default.home == tmp_path / ".local/share/peruse"
@@ -127,6 +128,79 @@ def test_multifield_search_and_sort(shelf, tmp_path):
     assert ids(filter="new") == [lone.id]
     with pytest.raises(ValueError):
         shelf.items(filter="invalid")
+
+
+def test_large_shelf_search_unicode_isolation_and_external_updates(shelf, tmp_path, imports):
+    folder = tmp_path / "日本語 – Editions"
+    for i in range(300):
+        book(folder / f"note-{i}.txt", f"Volume {i}")
+    special = book(folder / "月🌙.txt", "Straße Café ΕΛΛΑΔΑ 물결")
+    assert shelf.scan([folder]) == Scan(added=301)
+    ordered = shelf.items(sort="title")
+    assert len(ordered) == 301 and ordered[-1].meta.title == "Volume 299"
+    result = shelf.items("strasse Cafe\u0301 ελλαδα 日本語 月🌙 물결", sort="title")
+    assert len(result) == 1 and result[0].path == special
+    result[0].meta.title = "Edited by the caller"
+    assert shelf.items("cafe", sort="title")[0].meta.title.startswith("Straße")
+    assert [b.meta.title for b in shelf.items("volume note-29", sort="title")] == [
+        f"Volume {n}" for n in (29, *range(290, 300))
+    ]
+    shelf.set_favorite(result[0].id, True)
+    assert next(i for i in shelf.items(sort="title") if i.path == special).favorite
+    with Library(shelf.home) as other:
+        other.set_status(result[0].id, "finished")
+        other.add(book(folder / "new.txt", "A new arrival"))
+    updated = shelf.items(sort="title")
+    assert len(updated) == 302 and updated[0].meta.title == "A new arrival"
+    assert next(i for i in updated if i.path == special).status == "finished"
+    assert len(imports) == 302
+
+
+def test_named_shelves_persist_and_combine_with_search(shelf, tmp_path):
+    first = shelf.add(book(tmp_path / "one.txt", "Indigo Bridge"))
+    second = shelf.add(book(tmp_path / "two.txt", "Orchard"))
+    third = shelf.add(book(tmp_path / "three.txt", "Indigo Sky"))
+    shelf.set_shelf(first.id, "  Café   10 ")
+    shelf.set_shelf(first.id, "Cafe\u0301 10")
+    shelf.set_shelf(first.id, "Café 2")
+    shelf.set_shelf(second.id, "CAFÉ 10")
+    shelf.set_shelf(third.id, "Japanese 日本語")
+    shelf.set_favorite(second.id, True)
+    assert shelf.shelves() == ["Café 2", "Café 10", "Japanese 日本語"]
+    assert shelf.shelves(first.id) == ["Café 2", "Café 10"]
+    assert shelf.shelves(second.id) == ["Café 10"]
+    assert [b.id for b in shelf.items("indigo", shelf="café 10")] == [first.id]
+    assert [b.id for b in shelf.items(filter="favorites", shelf="Café 10")] == [second.id]
+    assert shelf.items(shelf="nonexistent") == []
+    with pytest.raises(ValueError):
+        shelf.set_shelf(first.id, " \t ")
+    with Library(shelf.home) as reopened:
+        assert [b.id for b in reopened.items(sort="title", shelf="Café 10")] == [
+            first.id,
+            second.id,
+        ]
+        reopened.set_shelf(first.id, "café 10", False)
+        assert reopened.shelves(first.id) == ["Café 2"]
+        assert reopened.shelves(second.id) == ["Café 10"]
+        reopened.set_shelf(second.id, "café 10", False)
+        assert reopened.shelves() == ["Café 2", "Japanese 日本語"]
+        assert len(reopened.items()) == 3
+
+
+def test_shelves_follow_moves_and_drop_empty_memberships(shelf, tmp_path):
+    first = shelf.add(book(tmp_path / "one.txt", "One"))
+    second = shelf.add(book(tmp_path / "two.txt", "Two"))
+    shelf.set_shelf(first.id, "Read next")
+    shelf.set_shelf(second.id, "Read next")
+    moved = first.path.rename(tmp_path / "renamed.txt")
+    assert shelf.scan([moved]) == Scan(moved=1)
+    assert shelf.shelves(shelf.find(moved).id) == ["Read next"]
+    shelf.remove(second.id)
+    assert [b.id for b in shelf.items(shelf="Read next")] == [first.id]
+    moved.rename(tmp_path / "temporarily away")
+    shelf.scan()
+    assert shelf.shelves() == ["Read next"]
+    assert shelf.prune() == 1 and shelf.shelves() == []
 
 
 def test_incremental_scan_and_corrupt_book(shelf, tmp_path, imports):

@@ -1,4 +1,5 @@
 """Shared import limits and lazy, indexable books for page-oriented sources."""
+
 from __future__ import annotations
 
 import re
@@ -25,7 +26,13 @@ def label(text: str | None) -> str:
 
 def xml(data: bytes) -> etree._Element:
     # Do not expand entities, load external DTDs or resolve XIncludes.
-    parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, remove_comments=True, remove_pis=True)
+    parser = etree.XMLParser(
+        resolve_entities=False,
+        no_network=True,
+        load_dtd=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
     tree = etree.fromstring(data, parser)
     if tree.getroottree().docinfo.doctype:
         raise BookError("Unsupported document type declaration in this archive.")
@@ -58,7 +65,7 @@ class Pages(Sequence[Section]):
 
 def page_toc(count: int) -> list[Entry]:
     step = 1 if count <= 500 else 10 ** (len(str(count)) - 2)
-    return [Entry(f"Page {i+1}", Position(i)) for i in range(0, count, step)]
+    return [Entry(f"Page {i + 1}", Position(i)) for i in range(0, count, step)]
 
 
 def picture(index: int, title: str = "") -> Section:

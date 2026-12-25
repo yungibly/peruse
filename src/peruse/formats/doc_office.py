@@ -1,4 +1,5 @@
 """Read WordprocessingML and OpenDocument directly, without running Office."""
+
 from __future__ import annotations
 
 import re
@@ -36,24 +37,28 @@ def _info(root: etree._Element, fallback: str) -> Metadata:
     def field(name: str) -> str:
         return label(root.findtext(".//" + name))
 
-    return Metadata(field("title") or fallback, field("creator") or field("initial-creator"),
-                    field("language"), field("description") or field("subject"),
-                    date=field("created") or field("creation-date") or field("date"))
+    return Metadata(
+        field("title") or fallback,
+        field("creator") or field("initial-creator"),
+        field("language"),
+        field("description") or field("subject"),
+        date=field("created") or field("creation-date") or field("date"),
+    )
 
 
 def metadata(path: Path) -> Metadata:
     ext = path.suffix.lower()
-    if ext == ".fodt":
+    if ext in {".fodt", ".fodp"}:
         # Flat ODT metadata lives near the start, before styles and the body.
         with path.open("rb") as f:
             data = f.read(128 * 1024)
         if end := re.search(rb"</(?:[\w.-]+:)?meta\s*>", data):
             tag = re.search(rb"<([\w.:-]+document)\b", data)
             if tag:
-                return _info(_tree(data[:end.end()] + b"</" + tag[1] + b">"), path.stem)
+                return _info(_tree(data[: end.end()] + b"</" + tag[1] + b">"), path.stem)
         return Metadata(path.stem)
     with ZipFile(path) as archive:
-        key = "meta.xml" if ext == ".odt" else "docProps/core.xml"
+        key = "meta.xml" if ext in {".odt", ".odp"} else "docProps/core.xml"
         return _info(_optional(archive, key, 2 << 20), path.stem)
 
 
@@ -91,13 +96,19 @@ def _image(parent: etree._Element, src: str, alt: str) -> None:
 
 def _word(archive: ZipFile) -> etree._Element:
     document = _tree(member(archive, "word/document.xml"))
-    rels = {r.get("Id"): r.get("Target", "") for r in
-            _optional(archive, "word/_rels/document.xml.rels") if r.get("Id")}
+    rels = {
+        r.get("Id"): r.get("Target", "")
+        for r in _optional(archive, "word/_rels/document.xml.rels")
+        if r.get("Id")
+    }
     styles = {s.get("styleId"): s for s in _optional(archive, "word/styles.xml").iter("style")}
     nums = _optional(archive, "word/numbering.xml")
     numbers = {n.get("numId"): _value(n, "abstractNumId") for n in nums.iter("num")}
-    formats = {(n.get("abstractNumId"), level.get("ilvl")): _value(level, "numFmt")
-               for n in nums.iter("abstractNum") for level in n.iter("lvl")}
+    formats = {
+        (n.get("abstractNumId"), level.get("ilvl")): _value(level, "numFmt")
+        for n in nums.iter("abstractNum")
+        for level in n.iter("lvl")
+    }
     out = etree.Element("body")
 
     note_marks = {}
@@ -106,10 +117,16 @@ def _word(archive: ZipFile) -> etree._Element:
         style = _value(node, "rPr/rStyle").lower()
         if node.find("rPr/vanish") is not None:
             return
-        for prop, tag, aliases in (("b", "b", ("strong", "bold")), ("i", "i", ("emphasis",)),
-                                   ("strike", "s", ()), ("code", "code", ("code", "verbatimchar"))):
+        for prop, tag, aliases in (
+            ("b", "b", ("strong", "bold")),
+            ("i", "i", ("emphasis",)),
+            ("strike", "s", ()),
+            ("code", "code", ("code", "verbatimchar")),
+        ):
             attr = node.find("rPr/" + prop)
-            if style in aliases or (attr is not None and attr.get("val") not in {"0", "false", "off"}):
+            if style in aliases or (
+                attr is not None and attr.get("val") not in {"0", "false", "off"}
+            ):
                 parent = etree.SubElement(parent, tag)
         if _value(node, "rPr/vertAlign") == "superscript":
             parent = etree.SubElement(parent, "sup")
@@ -148,7 +165,7 @@ def _word(archive: ZipFile) -> etree._Element:
             return etree.SubElement(parent, "span")
         tag = "p"
         if level in ("0", "1", "2", "3", "4", "5"):
-            tag = f"h{int(level)+1}"
+            tag = f"h{int(level) + 1}"
         elif name == "title":
             tag = "h1"
         elif match := re.fullmatch(r"heading\s*([1-6])", name):
@@ -178,7 +195,9 @@ def _word(archive: ZipFile) -> etree._Element:
             elif tag == "bookmarkStart" and node.get("name"):
                 etree.SubElement(target, "span", id=node.get("name"))
             elif tag == "hyperlink":
-                href = "#" + node.get("anchor") if node.get("anchor") else rels.get(node.get("id"), "")
+                href = (
+                    "#" + node.get("anchor") if node.get("anchor") else rels.get(node.get("id"), "")
+                )
                 visit(node, _link(target, href))
             elif tag in {"tbl", "tr", "tc"}:
                 visit(node, etree.SubElement(target, {"tbl": "table", "tr": "tr", "tc": "td"}[tag]))
@@ -191,7 +210,10 @@ def _word(archive: ZipFile) -> etree._Element:
         for item in notes.iter(kind):
             index = item.get("id", "")
             if index.isdecimal() and item.get("type", "normal") == "normal":
-                visit(item, etree.SubElement(out, "aside", id=kind[0] + "n" + index, role="doc-footnote"))
+                visit(
+                    item,
+                    etree.SubElement(out, "aside", id=kind[0] + "n" + index, role="doc-footnote"),
+                )
     return out
 
 
@@ -206,21 +228,38 @@ def _odt(document: etree._Element, styles: etree._Element) -> etree._Element:
             props = style.find("text-properties")
             if props is None:
                 continue
-            tags[style.get("name")] = [tag for attr, key, tag in (
-                ("font-weight", "bold", "b"), ("font-style", "italic", "i"),
-                ("text-line-through-style", "solid", "s"),
-            ) if props.get(attr) == key]
+            tags[style.get("name")] = [
+                tag
+                for attr, key, tag in (
+                    ("font-weight", "bold", "b"),
+                    ("font-style", "italic", "i"),
+                    ("text-line-through-style", "solid", "s"),
+                )
+                if props.get(attr) == key
+            ]
     out = etree.Element("body")
     notes = []
-    containers = {"list": "ul", "list-item": "li", "table": "table", "table-row": "tr",
-                  "table-cell": "td", "section": "section"}
+    containers = {
+        "list": "ul",
+        "list-item": "li",
+        "table": "table",
+        "table-row": "tr",
+        "table-cell": "td",
+        "section": "section",
+    }
     skip = {"annotation", "tracked-changes", "deletion", "forms", "scripts", "title", "desc"}
 
     def visit(node, parent):
         tag = node.tag
         if tag in skip:
             return
-        if tag in {"h", "p"}:
+        if tag == "page":
+            parent = etree.SubElement(parent, "section", slide=node.get("name", ""))
+        elif tag == "frame" and node.get("class") == "title":
+            parent = etree.SubElement(parent, "h1")
+        elif tag == "notes":
+            parent = etree.SubElement(parent, "blockquote")
+        elif tag in {"h", "p"}:
             style = node.get("style-name", "").lower()
             if tag == "h":
                 depth = node.get("outline-level", "1")
@@ -254,8 +293,8 @@ def _odt(document: etree._Element, styles: etree._Element) -> etree._Element:
             _image(parent, key, node.get("name", ""))
             return
         elif tag == "note":
-            key = node.get("id") or f"note-{len(notes)+1}"
-            _note(parent, key, node.findtext("note-citation") or str(len(notes)+1))
+            key = node.get("id") or f"note-{len(notes) + 1}"
+            _note(parent, key, node.findtext("note-citation") or str(len(notes) + 1))
             aside = etree.Element("aside", role="doc-footnote", id=key)
             notes.append(aside)
             if (body := node.find("note-body")) is not None:

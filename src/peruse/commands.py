@@ -88,6 +88,7 @@ def commands(context: str) -> list[Command]:
         Command("c-u", "Half a page up"),
         Command("tab", "Library", ("escape",)),
         Command("o", "Open a file or folder"),
+        Command("r", "Reload current file"),
         Command("t", "Table of contents"),
         Command("L", "Next chapter", ("]",)),
         Command("H", "Previous chapter", ("[",)),

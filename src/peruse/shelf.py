@@ -322,7 +322,6 @@ class Shelf:
                 self.order = order
                 self.db.set_setting("sort", order)
                 self.app.dismiss()
-                self.refresh()
 
         self.app.present(
             Panel(

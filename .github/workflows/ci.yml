@@ -29,11 +29,11 @@ jobs:
           - os: windows-latest
             python: "3.12"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install ".[comics]" pytest pyte pexpect
+      - run: python -m pip install ".[comics]" pytest pytest-asyncio pyte pexpect
       - run: python -m pytest -q
       - run: peruse --formats
       - run: peruse --print src/peruse/the-night-ferry.md
@@ -43,8 +43,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: python -m pip install uv
@@ -58,3 +58,20 @@ jobs:
           cd "$RUNNER_TEMP"
           peruse --version
           python -c "from peruse.shelf import DEMO; from peruse.formats import open_book; assert len(open_book(DEMO).toc) == 3"
+  helpers:
+    name: Optional document tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install local format helpers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends calibre djvulibre-bin pandoc antiword tesseract-ocr tesseract-ocr-eng libarchive-dev texlive-latex-base
+      - run: python -m pip install ".[comics]" pytest pytest-asyncio
+      - run: python -m pytest -q tests/test_documents*.py tests/test_reader.py
+        env:
+          QT_QPA_PLATFORM: offscreen

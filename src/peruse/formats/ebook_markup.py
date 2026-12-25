@@ -8,6 +8,7 @@ from lxml import etree
 
 from ..model import Block, Book, BookError, Entry, Metadata, Position, Section, Span
 from .ebook_io import clean, compact, content, image_loader, resolve
+from .ebook_structure import prepare, table_cells
 
 _HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 _INLINE = {
@@ -81,7 +82,7 @@ _CSS = {
 }
 _WS = re.compile(r"[\t\r\n\f ]+")
 _NOTE = {"footnote", "endnote", "rearnote", "doc-footnote", "doc-endnote", "footnote-item"}
-_NOTE_REF = {"noteref", "doc-noteref", "footnote-ref"}
+_NOTE_REF = {"noteref", "doc-noteref", "footnote-ref", "fnanchor"}
 _NOTE_ID = re.compile(r"#(?:fn|ftn|note|footnote|endnote)[-_:]?\d", re.IGNORECASE)
 _PRINT_MARK = re.compile(r"^(\*{1,3}(?:\(\d+\))?|[†‡]|\[\d+\])\s+")
 _BACKLINK = re.compile(r"(?:\s*[↩↵↑⤴]\ufe0f?\ufe0e?)+\s*$")
@@ -120,6 +121,8 @@ class _Blocks:
         self._kind = "p"
         self._counters: list[int | None] = []
         self._marker = ""
+        self._padding: dict[etree._Element, tuple[str, str]] = {}
+        self._in_cell = False
 
     def _put(self, text: str, *, styled: bool = True) -> None:
         start = self._length
@@ -141,6 +144,8 @@ class _Blocks:
         if self._kind == "pre":
             self._put(raw)
             return
+        if self._in_cell:
+            raw = raw.replace("\xa0", " ")
         text = _WS.sub(" ", raw)
         word = text.strip(" ")
         if not word:
@@ -160,7 +165,7 @@ class _Blocks:
 
     def _flush(self) -> None:
         text = "".join(self._parts)
-        if text.strip():
+        if text.strip() and (self._kind != "list" or text.replace("│", "").strip()):
             pos = Position(self.index, len(self.blocks))
             self.blocks.append(Block(text, self._kind, self._spans))
             if self._kind in _HEADINGS:
@@ -186,6 +191,10 @@ class _Blocks:
             or node.get("data-src", "")
         )
         caption = compact(node.get("alt") or node.get("title") or node.get("aria-label", ""))
+        if caption.casefold() == "decorative" or node.get("role") in {"presentation", "none"}:
+            return
+        if not caption and re.search(r"(?:^|[_/.-])cover(?:[._-]|$)", uri, re.IGNORECASE):
+            caption = "Cover"
         if not uri or uri.startswith("#") and not self.source:
             self._text(caption)
             return
@@ -211,6 +220,8 @@ class _Blocks:
         if not key:
             return
         self._styles.append(("link", key))
+        if roles & {"doc-backlink", "footnote-backref", "backlink", "label"}:
+            return
         if (
             roles & _NOTE_REF
             or ("superscript", "") in self._styles
@@ -249,6 +260,14 @@ class _Blocks:
             .lower()
             .split()
         )
+        if roles & {"doc-pagebreak", "pagebreak", "pagenum", "x-ebookmaker-pageno"}:
+            # Suppress running folios, retaining their print-edition anchors.
+            for marker in node.iter():
+                if label := marker.get("id") or marker.get("name"):
+                    self.targets[f"{self.source}#{clean(label)}"] = Position(
+                        self.index, len(self.blocks), self._length
+                    )
+            return
         note = tag != "a" and bool(roles & _NOTE)
         if not note and (
             "hidden" in node.attrib
@@ -264,11 +283,21 @@ class _Blocks:
                 self._kind = tag
             elif tag == "blockquote":
                 self._kind = "quote"
+            elif tag == "table":
+                self._padding.update(table_cells(node))
+            elif tag == "tr":
+                self._kind = "list"
             elif tag == "li":
                 self._kind = "list"
                 self._list_item(node)
             elif tag in {"ol", "ul"}:
                 self._counters.append(_number(node.get("start", ""), 1) if tag == "ol" else None)
+        in_cell = self._in_cell
+        if tag in {"td", "th"}:
+            self._in_cell = True
+            before, after = self._padding.get(node, ("  │  " if self._parts else "", ""))
+            if before:
+                self._put(before, styled=False)
         start = len(self.blocks)
         anchor = node.get("id") or node.get("xml:id") or node.get("name")
         if anchor:
@@ -293,8 +322,6 @@ class _Blocks:
         elif tag in {"img", "image"}:
             self._image(node)
         else:
-            if tag in {"td", "th"} and self._parts:
-                self._put("  │  ", styled=False)
             if tag == "q":
                 self._text("“")
             self._text(node.text)
@@ -305,6 +332,10 @@ class _Blocks:
                 self._text("”")
         del self._styles[style_depth:]
         del self._active[style_depth:]
+        if tag in {"td", "th"}:
+            if after:
+                self._put(after, styled=False)
+            self._in_cell = in_cell
         if boundary:
             self._flush()
             if note and (text := _note_text(self.blocks[start:])):
@@ -321,6 +352,7 @@ class _Blocks:
             self._kind = previous_kind
 
     def render(self, root: etree._Element) -> None:
+        prepare(root)
         self._visit(root)
         self._flush()
         # An empty anchor at a paragraph boundary or EOF still needs a valid position.
@@ -329,7 +361,9 @@ class _Blocks:
                 last = self.blocks[-1]
                 self.targets[key] = Position(self.index, len(self.blocks) - 1, len(last.text))
             elif self.blocks and pos.offset > len(self.blocks[pos.block].text):
-                self.targets[key] = Position(self.index, pos.block, len(self.blocks[pos.block].text))
+                self.targets[key] = Position(
+                    self.index, pos.block, len(self.blocks[pos.block].text)
+                )
 
 
 class Flow:

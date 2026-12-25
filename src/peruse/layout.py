@@ -219,32 +219,79 @@ class Layout:
                 remaining -= 1
         return last
 
-    def end(self, height: int) -> Position:
-        final = self.clamp(Position(len(self.book.sections), 1 << 30, 1 << 30))
-        return self.move(final, 1 - height, blanks=True)
+    def scan(self, pos: Position) -> bool:
+        if not self.book.page:
+            return False
+        blocks = self.book.sections[pos.section].blocks
+        return len(blocks) == 1 and blocks[0].kind == "image"
 
-    def page(self, pos: Position, height: int) -> Leaf:
+    def backfill(
+        self, pos: Position, height: int, thumbnails: int = 0, *, include=False
+    ) -> Position:
+        """Fit preceding lines into a column, without spilling past its bottom.
+
+        Blank paragraph spacing counts between lines, never below the last
+        visible line. A full-page scan is always its own stop.
+        """
+        stream = self._walk(pos, -1)
+        if not include:
+            next(stream, None)
+        result = None
+        space = height
+        for row in stream:
+            if row is None:
+                if result is not None:
+                    space -= 1
+                continue
+            if self.scan(row.pos):
+                return result or row.pos
+            space -= 1
+            if thumbnails and not row.pos.offset and self.block(row.pos).image:
+                space -= thumbnails
+            if space < 0:
+                break
+            result = row.pos
+        return result or pos
+
+    def end(self, height: int, thumbnails: int = 0) -> Position:
+        final = self.clamp(Position(len(self.book.sections), 1 << 30, 1 << 30))
+        return self.backfill(final, height, thumbnails, include=True)
+
+    def _soft_break(self, rows, following):
+        # Avoid leaving a heading at the bottom, even when its paragraph's
+        # first line also needs to move. Always make at least one line of progress.
+        i = len(rows) - 1
+        while i > 0 and rows[i] is None:
+            i -= 1
+        last = rows[i]
+        if i <= 0 or not last or last.pos.offset or self.block(last.pos).image:
+            return None
+        if self.block(last.pos).kind.startswith("h"):
+            return i
+        if (last.pos.section, last.pos.block) != (following.pos.section, following.pos.block):
+            return None
+        j = i - 1
+        while j > 0 and rows[j] is None:
+            j -= 1
+        if j > 0 and rows[j] and self.block(rows[j].pos).kind.startswith("h"):
+            return j
+        return i
+
+    def page(self, pos: Position, height: int, thumbnails: int = 0) -> Leaf:
         rows: list[Row | None] = []
         for row in self._walk(pos, 1):
             if len(rows) >= height:
                 if row is None:
                     continue
-                # Keep a heading with the following line and avoid a lone first line.
-                if height >= 6:
-                    tail = len(rows) - 1
-                    while tail > 1 and rows[tail] is None:
-                        tail -= 1
-                    candidate = rows[tail]
-                    if candidate and tail > 0:
-                        same = (
-                            candidate.pos.section == row.pos.section
-                            and candidate.pos.block == row.pos.block
-                        )
-                        if not candidate.pos.offset and (
-                            same or self.block(candidate.pos).kind.startswith("h")
-                        ):
-                            return Leaf(rows[:tail], candidate.pos)
+                if height >= 6 and (tail := self._soft_break(rows, row)) is not None:
+                    return Leaf(rows[:tail], rows[tail].pos)
                 return Leaf(rows, row.pos)
+            if row and rows and self.scan(row.pos):
+                return Leaf(rows, row.pos)
+            if thumbnails and row and row.pos.offset == 0 and self.block(row.pos).image:
+                if len(rows) + thumbnails + 1 > height:
+                    return Leaf(rows, row.pos)
+                rows.extend([None] * thumbnails)
             rows.append(row)
         return Leaf(rows, None)
 

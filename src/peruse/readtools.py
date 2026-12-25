@@ -72,6 +72,8 @@ class ReadTools:
     def chapter(self, direction):
         r = self.r
         idx = r.chapter_at(r.pos) + direction
+        if direction > 0 and r.pos < r.entries[0]:
+            idx = 0
         if idx < 0:
             r.move_to(Position(), True)
         elif idx >= len(r.toc):
@@ -147,7 +149,10 @@ class ReadTools:
             self.pending = False
             p.entries = [
                 Choice(
-                    hit.snippet, i, right=f"{int(100 * r.progress.fraction(hit.pos))}%", keywords=""
+                    hit.snippet,
+                    i,
+                    right=f"{round(100 * r.progress.fraction(hit.pos))}%",
+                    keywords="",
                 )
                 for i, hit in enumerate(results)
             ]
@@ -164,7 +169,7 @@ class ReadTools:
         self.app.run_task(run())
 
     def found(self, i):
-        if self.pending:
+        if self.pending and self.app.panel and self.app.panel.tag == "search":
             self.app.panel.selected = 1
             return
         if i is None:
@@ -172,7 +177,15 @@ class ReadTools:
         r = self.r
         r.result = i % len(r.results)
         hit = r.results[r.result]
-        r.move_to(r.layout.move(hit.pos, -min(3, r.height // 4)), True, text=True)
+        start = r.layout.move(hit.pos, -min(3, r.height // 4))
+        # Context may be a previous scanned page or an illustration that
+        # takes the entire remaining column. Keep the match visible.
+        if r.book.page and start.section != hit.pos.section:
+            start = Position(hit.pos.section)
+        preview = r.layout.page(start, r.height, getattr(r, "thumbnail_height", 0))
+        if preview.after is not None and preview.after <= hit.pos:
+            start = hit.pos
+        r.move_to(start, True, text=True)
         r.match = hit.pos, hit.length
         self.app.panel = None
         self.app.say(f"{r.result + 1} of {len(r.results)}   n next   N previous")
@@ -192,7 +205,15 @@ class ReadTools:
         if link.image:
             r.picture = Picture(r.pos.section, link.href)
         elif note := r.book.notes.get(link.href):
-            self.app.message("Footnote", note)
+            self.app.present(
+                Panel(
+                    "Footnote",
+                    "footnote",
+                    body=note,
+                    placeholder=link.href,
+                    footer=[("Esc", "back"), ("↑ ↓", "scroll")],
+                )
+            )
         elif link.href in r.book.targets:
             r.move_to(r.book.targets[link.href], True, text=True)
         elif urlsplit(link.href).scheme.lower() in {"http", "https"}:
@@ -253,7 +274,7 @@ class ReadTools:
         r = self.r
         pos, text = r.quote()
         if kind == "bookmark":
-            pos = r.pos
+            pos = pos if r.match else r.pos
             existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
             if existing:
                 self.db.delete_annotation(existing.id)
@@ -355,7 +376,7 @@ class ReadTools:
         panel.actions = {"e": edit, "D": remove, "x": export, "i": show}
         self.app.present(panel, replace=replace)
 
-    def lookup(self):
+    def lookup(self, initial=""):
         def query(text):
             if not text.strip():
                 return
@@ -377,7 +398,10 @@ class ReadTools:
 
             self.background(text, lookup)
 
-        self.app.prompt("Dictionary", query, placeholder="Look up a word")
+        if initial.strip() and len(initial.split()) == 1:
+            query(initial)
+        else:
+            self.app.prompt("Dictionary", query, initial, placeholder="Look up a word")
 
     def background(self, title, work):
         self.app.message(title, "Working…")

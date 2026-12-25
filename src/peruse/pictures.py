@@ -6,6 +6,7 @@ import base64
 import io
 import os
 from dataclasses import dataclass
+from functools import lru_cache
 
 from PIL import Image, ImageOps
 
@@ -97,6 +98,30 @@ class Viewer:
         self.book = book
         self.key = self.view = None
         self.image: Image.Image | None = None
+        self.preview = lru_cache(maxsize=24)(self._preview)
+
+    def _preview(self, key: str, w: int, h: int, mono: bool) -> tuple[int, list[str]]:
+        """Bound cache memory by retaining only cell art, never the decoded original."""
+        if not self.book.image:
+            return 0, []
+        try:
+            image = self.book.image(key)
+            image = image.convert("RGBA")
+            image.thumbnail((w, h * 2), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGB", (image.width, image.height + image.height % 2), "white")
+            canvas.paste(image, mask=image.getchannel("A"))
+            return image.width, _blocks(canvas, "mono" if mono else "ansi")
+        except (BookError, OSError, ValueError, KeyError):
+            # The actionable diagnostic is available by opening the illustration.
+            return 0, []
+
+    def thumbnail(self, out: Screen, key: str, x: int, y: int, w: int, h: int, action):
+        width, rows = self.preview(key, min(w, 54), h, out.plain or protocol() == "mono")
+        left = x + (w - width) // 2
+        for i, text in enumerate(rows):
+            line = y - len(rows) + i
+            out.lines[line].append(Piece(left, text, "", width, raw=True))
+            out.target(line, left, width, action)
 
     def draw(self, out: Screen, picture: Picture):
         method = protocol()

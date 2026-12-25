@@ -13,7 +13,7 @@ from . import formats
 from .commands import DISPLAY, commands
 from .library import Library
 from .model import BookError, Position
-from .panels import Choice, Field, Panel
+from .panels import Choice, Field, Panel, footnote
 from .reading import Preferences, Reading
 from .readtools import ReadTools
 from .screen import THEMES, Screen
@@ -67,8 +67,8 @@ class App:
             elif self.db.roots():
                 self.shelf.scan(quiet=True)
 
-    def open(self, path: Path, position: Position | None = None):
-        if self.reader and self.reader.item.path == path.resolve():
+    def open(self, path: Path, position: Position | None = None, *, reload=False):
+        if self.reader and not reload and self.reader.item.path == path.resolve():
             if position is not None:
                 self.reader.move_to(position, True)
             self.panel = None
@@ -190,7 +190,7 @@ class App:
         if self.panel is None and self.reader is None:
             self.shelf.show()
         if self.panel and self.panel.tag == "shelf":
-            self.shelf.refresh()
+            self.shelf.refresh(getattr(self.panel.current(), "id", None))
 
     def message(self, title, body):
         self.present(
@@ -259,6 +259,7 @@ class App:
             ("width", "Column width"),
             ("compact", "Compact paragraphs"),
             ("spread", "Two columns at 100+ cells"),
+            ("illustrations", "Inline illustrations"),
             ("footer", "Show progress"),
             ("minutes", "Estimate time left"),
             ("pace", "Reading speed · words/min"),
@@ -336,6 +337,11 @@ class App:
         out = Screen(w, h, self.prefs.theme, plain)
         if w < 20 or h < 6:
             out.centered(h // 2, "Enlarge terminal", "muted")
+        elif self.panel and self.panel.tag == "footnote":
+            self.reader.draw(out)
+            if not footnote(out, self.panel.body, self.prefs.width, self.panel.placeholder):
+                out = Screen(w, h, self.prefs.theme, plain)
+                self.panel.draw(out)
         elif self.panel:
             self.panel.draw(out)
         elif self.reader:
@@ -432,7 +438,7 @@ class App:
                 p.choose(p.current())
             elif p.body:
                 self.dismiss()
-        elif key == "/" and tag not in {"message", "confirm", "settings"}:
+        elif key == "/" and tag not in {"message", "footnote", "confirm", "settings"}:
             p.field = Field()
             p.index = 0
             if tag == "shelf":
@@ -469,8 +475,13 @@ class App:
                 r.select = min(
                     len(r.rows) - 1, max(0, r.select + (1 if key in {"down", "j"} else -1))
                 )
+            elif key in {"left", "h", "right", "l", "w"}:
+                r.next_word(-1 if key in {"left", "h"} else 1)
+            elif key == "d":
+                t.lookup(r.quote()[1])
             elif key == " ":
                 r.anchor = r.select if r.anchor is None else None
+                r.first_word = r.word if r.anchor is not None else None
             elif key == "enter":
                 t.annotate("highlight")
             elif key == "a":
@@ -507,6 +518,8 @@ class App:
                 self.shelf.scan(quiet=True)
         elif key == "o":
             self.shelf.browse()
+        elif key == "r":
+            self.open(r.item.path, r.pos, reload=True)
         elif key in {" ", "left"}:
             self.turn(1 if key == " " else -1)
         elif key in {"up", "down", "c-u", "c-d"}:
@@ -540,7 +553,7 @@ class App:
         elif key == "i":
             t.info()
         elif key == "v" and r.rows:
-            r.select = 0
+            r.start_selection()
         elif key in {"a", "b"}:
             t.annotate("note" if key == "a" else "bookmark")
         elif key == "B":

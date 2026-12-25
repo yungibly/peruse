@@ -8,6 +8,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from time import monotonic
 
+import regex
+
 from .layout import Layout, Row, cells, clean, geometry
 from .library import Annotation, Item, Progress
 from .model import Block, Book, Entry, Position
@@ -29,6 +31,7 @@ class Preferences:
     theme: str = "Terminal"
     spread: bool = False
     compact: bool = False
+    illustrations: bool = True
     footer: bool = True
     mouse: bool = True
     minutes: bool = False
@@ -54,6 +57,7 @@ class Reading:
         self.pos = self.layout.clamp(item.pos)
         self.height = 1
         self.columns = 1
+        self.thumbnail_height = 0
         self.after: Position | None = self.pos
         self.visited: list[tuple[Position, Position]] = []
         self.back: list[Position] = []
@@ -69,6 +73,8 @@ class Reading:
         self.match: tuple[Position, int] | None = None
         self.select: int | None = None
         self.anchor: int | None = None
+        self.word: int | None = None
+        self.first_word: int | None = None
         self.toc = sorted(book.toc, key=lambda e: e.pos)
         if not self.toc:
             self.toc = [
@@ -88,7 +94,19 @@ class Reading:
         self.marks = marks
         self.marked = defaultdict(list)
         for mark in marks:
-            self.marked[(mark.pos.section, mark.pos.block)].append(mark)
+            pos = self.layout.clamp(mark.pos)
+            # Quote() separates adjacent source blocks by a newline. Preserve
+            # that range when a later resize divides the quote differently.
+            if mark.kind == "bookmark" or "\n" not in mark.text:
+                self.marked[(pos.section, pos.block)].append(
+                    (mark, pos.offset, len(mark.text), True)
+                )
+                continue
+            for i, part in enumerate(mark.text.split("\n")):
+                self.marked[(pos.section, pos.block)].append((mark, pos.offset, len(part), i == 0))
+                pos = self.layout._adjacent(pos, 1)
+                if pos is None:
+                    break
 
     def tick(self, active: bool):
         now = monotonic()
@@ -149,7 +167,7 @@ class Reading:
         elif self.visited and self.visited[-1][1] == self.pos:
             self.move_to(self.visited.pop()[0])
         else:
-            pos = self.layout.move(self.pos, -self.height * self.columns, blanks=True)
+            pos = self.layout.backfill(self.pos, self.height * self.columns, self.thumbnail_height)
             if pos == self.pos:
                 return False
             self.move_to(pos)
@@ -163,26 +181,91 @@ class Reading:
         end = (
             Position(len(self.book.sections) - 1)
             if self.picture
-            else self.layout.end(self.height * self.columns)
+            else self.layout.end(self.height * self.columns, self.thumbnail_height)
         )
+        if self.columns == 2 and not self.picture:
+            # Moving an orphan at the inner column boundary can consume one
+            # more row, so verify the last line is actually in this spread.
+            for _ in range(self.height):
+                second = self.layout.page(end, self.height, self.thumbnail_height).after
+                if (
+                    second is None
+                    or self.layout.page(second, self.height, self.thumbnail_height).after is None
+                ):
+                    break
+                end = self.layout.move(end, 1)
         self.move_to(end, True)
+
+    def match_line(self) -> int:
+        if self.match:
+            hit = self.match[0]
+            for i, row in enumerate(self.rows):
+                if row.pos <= hit < Position(row.pos.section, row.pos.block, row.end):
+                    return i
+        return 0
+
+    def start_selection(self):
+        self.automatic = False
+        self.select = self.match_line()
+        self.first_word = self.word = self.anchor = None
+
+    def words(self, i: int):
+        # Select one ideograph, word or other visible grapheme at a time.
+        return [
+            m.span()
+            for m in regex.finditer(
+                r"\p{Han}|[\p{L}\p{M}\p{N}]+(?:['’][-\p{L}\p{M}\p{N}]+)*|(?=\S)\X",
+                self.rows[i].text,
+            )
+        ] or [(0, len(self.rows[i].text))]
+
+    def next_word(self, delta: int):
+        if self.select is None or not self.rows:
+            return
+        words = self.words(self.select)
+        if self.word is None:
+            self.word = 0 if delta > 0 else len(words) - 1
+        elif self.word + delta < 0 and self.select:
+            self.select -= 1
+            self.word = len(self.words(self.select)) - 1
+        elif self.word + delta >= len(words) and self.select + 1 < len(self.rows):
+            self.select += 1
+            self.word = 0
+        else:
+            self.word = max(0, min(len(words) - 1, self.word + delta))
+
+    def selection(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        i = self.select if self.select is not None else self.match_line()
+        j = self.anchor if self.anchor is not None else i
+
+        def span(index, word):
+            if word is None:
+                return (0, len(self.rows[index].text))
+            words = self.words(index)
+            return words[min(len(words) - 1, word)]
+
+        a, b = span(i, self.word if self.select is not None else None)
+        c, d = span(j, self.first_word) if self.anchor is not None else (a, b)
+        return min((i, a), (j, c)), max((i, b), (j, d))
 
     def quote(self) -> tuple[Position, str]:
         if not self.rows:
             return self.pos, self.chapter
-        first = self.select or 0
-        last = self.anchor if self.anchor is not None else first
-        start = self.rows[min(first, last)].pos
+        (first, begin), (last, end) = self.selection()
+        origin = self.rows[first].pos
+        start = Position(origin.section, origin.block, origin.offset + begin)
         parts: list[str] = []
         prev_end = 0
         previous = None
-        for row in self.rows[min(first, last) : max(first, last) + 1]:
+        for i in range(first, last + 1):
+            row = self.rows[i]
+            text = row.text[begin if i == first else 0 : end if i == last else None]
             key = row.pos.section, row.pos.block
             if key == previous:
                 block = self.layout.block(row.pos)
-                parts[-1] += clean(block.text[prev_end : row.pos.offset]) + row.text
+                parts[-1] += clean(block.text[prev_end : row.pos.offset]) + text
             else:
-                parts.append(row.text)
+                parts.append(text)
             previous, prev_end = key, row.end
         return start, "\n".join(parts).strip()
 
@@ -221,11 +304,18 @@ class Reading:
             self.visited.clear()
         self.height, self.columns = height, len(xs)
         self.after = self.pos
+        self.thumbnail_height = (
+            min(10, height // 3)
+            if self.prefs.illustrations and height >= 12 and self.book.image
+            else 0
+        )
         visible = []
         for x in xs:
             if self.after is None:
                 break
-            leaf = self.layout.page(self.after, height)
+            if x != xs[0] and self.layout.scan(self.after):
+                break
+            leaf = self.layout.page(self.after, height, self.thumbnail_height)
             self.after = leaf.after
             for i, row in enumerate(leaf.rows):
                 if row is not None and row.text:
@@ -235,12 +325,15 @@ class Reading:
             self.select = min(self.select, max(0, len(visible) - 1))
             if self.anchor is not None:
                 self.anchor = min(self.anchor, max(0, len(visible) - 1))
+        if self.select is not None and visible:
+            (first, begin), (last, end) = self.selection()
         for i, (row, y, x) in enumerate(visible):
-            selected = self.select is not None and (
-                self.select == i
-                or self.anchor is not None
-                and min(self.select, self.anchor) <= i <= max(self.select, self.anchor)
-            )
+            selected = None
+            if self.select is not None and first <= i <= last:
+                selected = (
+                    row.pos.offset + (begin if first == i else 0),
+                    row.pos.offset + end if last == i else row.end,
+                )
             block = self.layout.block(row.pos)
             if block.kind == "rule":
                 x += max(0, (width - cells(row.text)) // 2)
@@ -254,6 +347,8 @@ class Reading:
                     ("Enter", "highlight"),
                     ("a", "note"),
                     ("Space", "extend"),
+                    ("← →", "word"),
+                    ("d", "define"),
                     ("y", "copy"),
                     ("Esc", "back"),
                 ],
@@ -262,7 +357,7 @@ class Reading:
             self._footer(out, xs[0], xs[-1] + width)
 
     def _footer(self, out, left, right):
-        percent = int(self.progress.fraction(self.pos) * 100)
+        percent = round(self.progress.fraction(self.pos) * 100)
         status = "End" if self.after is None else f"{percent}%"
         if self.book.page:
             status = f"{self.pos.section + 1} / {len(self.book.sections)}"
@@ -278,25 +373,32 @@ class Reading:
         )
         out.put(out.h - 1, start, status, "muted", right - start, ("key", "g"))
 
-    def _row(self, out: Screen, row: Row, block: Block, y: int, x: int, width: int, selected: bool):
+    def _row(
+        self,
+        out: Screen,
+        row: Row,
+        block: Block,
+        y: int,
+        x: int,
+        width: int,
+        selected: tuple[int, int] | None,
+    ):
         pos = row.pos
         base = {"quote": "italic", "pre": "accent", "rule": "muted", "image": "accent"}.get(
             block.kind, ""
         )
         if block.kind.startswith("h"):
             base = "bold" if block.kind in {"h1", "h2"} else "bold accent"
-        if selected:
-            base += " selected"
         marks = self.marked.get((pos.section, pos.block), ())
-        ranges = []
-        for mark in marks:
-            if pos.offset <= mark.pos.offset < max(row.end, pos.offset + 1) and x >= 2:
+        ranges = [(*selected, "selected", None)] if selected else []
+        for mark, start, length, first in marks:
+            if first and pos.offset <= start < max(row.end, pos.offset + 1) and x >= 2:
                 out.put(
                     y, x - 2, "◆" if mark.kind == "bookmark" else "•", "accent", action=("key", "B")
                 )
             if mark.kind != "bookmark":
-                ranges.append((mark.pos.offset, mark.pos.offset + len(mark.text), "mark", None))
-        if self.match:
+                ranges.append((start, start + length, "mark", None))
+        if self.match and self.select is None:
             p, length = self.match
             if (pos.section, pos.block) == (p.section, p.block):
                 ranges.append((p.offset, p.offset + length, "hit", None))
@@ -314,6 +416,13 @@ class Reading:
             if link not in self.links:
                 self.links.append(link)
             ranges.append((pos.offset, row.end, "link", link))
+            if self.thumbnail_height and not pos.offset:
+                self.viewer.thumbnail(
+                    out, block.image, x, y, width, self.thumbnail_height, ("link", link)
+                )
+                padding = max(0, (width - cells(row.text) - cells(row.prefix)) // 2)
+                x += padding
+                width -= padding
         end = x + width
         x = out.put(y, x, row.prefix, "muted")
         boundaries = {pos.offset, row.end}

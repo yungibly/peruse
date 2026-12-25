@@ -1,4 +1,5 @@
 """Standalone images and comics. No archive member is extracted to a path."""
+
 from __future__ import annotations
 
 import re
@@ -17,8 +18,21 @@ from ..model import Book, BookError, Entry, Metadata, Position
 from .doc_common import MAX_IMAGE, MAX_PAGES, Pages, label, page_toc, picture, xml
 from .ebook_io import member, read
 
-IMAGES = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp", ".gif", ".bmp",
-          ".tiff", ".tif", ".jp2", ".j2k", ".avif"}
+IMAGES = {
+    ".jpg",
+    ".jpeg",
+    ".jpe",
+    ".jfif",
+    ".png",
+    ".webp",
+    ".gif",
+    ".bmp",
+    ".tiff",
+    ".tif",
+    ".jp2",
+    ".j2k",
+    ".avif",
+}
 COMICS = {".cbz", ".cbt", ".cbr", ".cb7"}
 _FORMATS = ("JPEG", "JPEG2000", "PNG", "WEBP", "GIF", "BMP", "TIFF", "AVIF")
 
@@ -52,8 +66,10 @@ def decode(source: Path | BinaryIO, width: int = 0, index: int = 0) -> Image.Ima
 
 
 def _natural(name: str):
-    return tuple((0, int(s)) if s.isdecimal() and len(s) < 32 else (1, s)
-                 for s in re.split(r"(\d+)", name.casefold()))
+    return tuple(
+        (0, int(s)) if s.isdecimal() and len(s) < 32 else (1, s)
+        for s in re.split(r"(\d+)", name.casefold())
+    )
 
 
 def _visible(name: str) -> bool:
@@ -69,9 +85,16 @@ def _info(data: bytes, title: str, count: int) -> tuple[Metadata, dict[int, str]
     series, issue = field("Series"), field("Number")
     if series:
         title = f"{series} #{issue}" if issue else series
-    meta = Metadata(field("Title") or title, field("Writer") or field("Penciller"),
-                    field("LanguageISO"), field("Summary"), series, issue,
-                    field("Publisher"), field("Year"))
+    meta = Metadata(
+        field("Title") or title,
+        field("Writer") or field("Penciller"),
+        field("LanguageISO"),
+        field("Summary"),
+        series,
+        issue,
+        field("Publisher"),
+        field("Year"),
+    )
     marks = {}
     for page in root.iter("Page"):
         key, mark = page.get("Image", ""), label(page.get("Bookmark"))
@@ -192,5 +215,11 @@ def open_book(path: Path) -> Book:
 
         sections = Pages(count, lambda i: picture(i, marks.get(i, "")))
         toc = [Entry(title, Position(i)) for i, title in sorted(marks.items())] or page_toc(count)
-        return Book(meta, sections, toc, image=lambda key: page(int(key), 2400),
-                    page=page, close=resources.pop_all().close)
+        return Book(
+            meta,
+            sections,
+            toc,
+            image=lambda key: page(int(key), 2400),
+            page=page,
+            close=resources.pop_all().close,
+        )

@@ -340,7 +340,7 @@ Visit [the deck](#on-deck), **bold**, *italic*, ~~old~~ and `code`.[^star]
         ("On deck", 1),
     ]
     blocks = book.sections[0].blocks
-    assert [block.text for block in blocks[3:6]] == ["Morning.", "Hour  │  Wind", "10  │  East"]
+    assert [block.text for block in blocks[3:6]] == ["Morning.", "Hour  │  Wind", "10    │  East"]
     assert blocks[6].kind == "pre" and blocks[6].text.startswith("  line 1\n  line 2")
     assert {span.style for span in blocks[1].spans} >= {"bold", "italic", "strike", "code", "link"}
     link, ref = [span.href for span in blocks[1].spans if span.style == "link"]

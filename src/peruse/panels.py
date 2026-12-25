@@ -209,3 +209,25 @@ class Panel:
                 out.put(y, left, line.text, "muted")
                 y += 1
         hints(out, left, width, self.footer, bottom)
+
+
+def footnote(out: Screen, note: str, measure: int, href: str) -> bool:
+    """Place a short note on the opposite edge from its reference."""
+    width = min(measure, out.w - 4)
+    lines = list(wrap(Block(note), 0, 0, width))
+    if len(lines) + 3 > out.h // 2:
+        return False
+    anchor = next(
+        (t.y for t in out.targets if t.action[0] == "link" and t.action[1].href == href), 0
+    )
+    top = 0 if anchor >= out.h // 2 else out.h - len(lines) - 3
+    left = (out.w - width) // 2
+    for y in range(top, top + len(lines) + 3):
+        out.clear_row(y)
+    heading = top + int(top > 0)
+    out.put(heading, left, "Footnote", "accent bold")
+    out.put(heading, left + width - 8, "Esc back", "muted", action=("key", "escape"))
+    for i, line in enumerate(lines):
+        out.put(heading + i + 1, left, line.text, "italic")
+    out.targets = [t for t in out.targets if t.action == ("key", "escape")]
+    return True

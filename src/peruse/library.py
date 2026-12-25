@@ -17,7 +17,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any, Self
@@ -65,6 +65,22 @@ class Scan:
     cancelled: bool = False
 
 
+@dataclass(slots=True)
+class _Listing:
+    """One ordered shelf, reused while the reader types a search."""
+
+    version: tuple[str, str, str | None, int, int]
+    entries: list[tuple[Item, str]]
+
+    def matches(self, terms: tuple[str, ...]) -> list[Item]:
+        # Metadata is mutable, so never expose the cached instance.
+        return [
+            replace(item, meta=replace(item.meta))
+            for item, searchable in self.entries
+            if all(term in searchable for term in terms)
+        ]
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS books (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -100,6 +116,13 @@ CREATE TABLE IF NOT EXISTS annotations (
     created REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS by_location ON annotations(book_id, section, block, offset);
+CREATE TABLE IF NOT EXISTS shelf_members (
+    shelf TEXT NOT NULL,
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    PRIMARY KEY(shelf, book_id)
+);
+CREATE INDEX IF NOT EXISTS by_book ON shelf_members(book_id);
 CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS ignored (path TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -115,6 +138,10 @@ def _home() -> Path:
 
 def _canonical(path: Path) -> Path:
     return Path(path).expanduser().resolve()
+
+
+def _shelf_name(value: str) -> str:
+    return unicodedata.normalize("NFC", " ".join(value.split()))
 
 
 def _supported(path: Path) -> bool:
@@ -136,6 +163,8 @@ def _metadata(path: Path) -> Metadata:
 
 
 def _fold(value: str) -> str:
+    if value.isascii():
+        return value.lower()
     return "".join(
         ch
         for ch in unicodedata.normalize("NFKD", value.casefold())
@@ -217,6 +246,7 @@ class Library:
         self._lock = threading.RLock()
         self._scans: set[threading.Event] = set()
         self._closed = False
+        self._listing: _Listing | None = None
         self._db = sqlite3.connect(
             self.home / "library.sqlite3", timeout=10, check_same_thread=False
         )
@@ -234,6 +264,7 @@ class Library:
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._listing = None
             self.cancel_scan()
             # Let a parser already in flight return without blocking the UI.
             if not self._scans:
@@ -252,6 +283,7 @@ class Library:
     def _write(self, sql: str, args: tuple = ()) -> None:
         with self._lock, self._db:
             self._db.execute(sql, args)
+            self._listing = None
 
     def get(self, book_id: int) -> Item | None:
         rows = self._rows("SELECT * FROM books WHERE id=?", (book_id,))
@@ -269,7 +301,38 @@ class Library:
                 return self.get(row["id"])
         return None
 
-    def items(self, query: str = "", sort: str = "recent", filter: str = "all") -> list[Item]:
+    def shelves(self, book_id: int | None = None) -> list[str]:
+        """List populated shelves, optionally restricted to one book."""
+        if book_id is None:
+            rows = self._rows("SELECT DISTINCT label FROM shelf_members")
+        else:
+            rows = self._rows("SELECT label FROM shelf_members WHERE book_id=?", (book_id,))
+        return sorted((row["label"] for row in rows), key=_natural)
+
+    def set_shelf(self, book_id: int, name: str, member: bool = True) -> None:
+        """Memberships own their shelf, so the last removal also drops the name."""
+        label = _shelf_name(name)
+        if not label:
+            raise ValueError("Enter a shelf name.")
+        key = label.casefold()
+        if member:
+            # First spelling wins, even when another process adds a book at once.
+            self._write(
+                """INSERT OR IGNORE INTO shelf_members(shelf, book_id, label)
+                   VALUES (?, ?, COALESCE(
+                       (SELECT label FROM shelf_members WHERE shelf=? LIMIT 1), ?))""",
+                (key, book_id, key, label),
+            )
+        else:
+            self._write("DELETE FROM shelf_members WHERE shelf=? AND book_id=?", (key, book_id))
+
+    def items(
+        self,
+        query: str = "",
+        sort: str = "recent",
+        filter: str = "all",
+        shelf: str | None = None,
+    ) -> list[Item]:
         """Search for all query words in any combination of the indexed fields."""
         filters = {
             "all": "1",
@@ -282,11 +345,29 @@ class Library:
         if filter not in filters:
             raise ValueError(f"Unknown library filter {filter!r}")
         terms = tuple(dict.fromkeys(_fold(query).split()))
+        shelf_key = _shelf_name(shelf).casefold() if shelf is not None else None
+        # total_changes covers this connection, data_version covers other Peruse
+        # processes. Hold no lock while filtering or copying the result.
+        with self._lock:
+            external = self._db.execute("PRAGMA data_version").fetchone()[0]
+            revision = self._db.total_changes
+            version = (sort, filter, shelf_key, revision, external)
+            if self._listing and self._listing.version != version:
+                self._listing = None
+            cached = self._listing
+        if cached is not None:
+            return cached.matches(terms)
+
         sql = (
-            "SELECT * FROM books WHERE "
+            """SELECT id, path, metadata, added, opened, favorite, status, progress,
+                      section, block, offset, seconds, missing, searchable FROM books WHERE """
             + filters[filter]
             + " AND instr(searchable, ?) > 0" * len(terms)
         )
+        params = terms
+        if shelf_key is not None:
+            sql += " AND id IN (SELECT book_id FROM shelf_members WHERE shelf=?)"
+            params += (shelf_key,)
         orders = {
             "recent": "opened DESC, added DESC, id DESC",
             "added": "added DESC, id DESC",
@@ -294,13 +375,11 @@ class Library:
         }
         if sort in orders:
             sql += " ORDER BY missing, " + orders[sort]
-        items = [_item(row) for row in self._rows(sql, terms)]
-        if sort in orders:
-            return items
-        if sort not in ("title", "author", "series"):
+        elif sort not in ("title", "author", "series"):
             raise ValueError(f"Unknown library sort {sort!r}")
 
-        def sort_key(item: Item) -> tuple:
+        def sort_key(entry: tuple[Item, str]) -> tuple:
+            item = entry[0]
             meta = item.meta
             if sort == "series":
                 group = (not meta.series, _natural(meta.series), _natural(str(meta.number)))
@@ -310,7 +389,17 @@ class Library:
                 group = ()
             return (item.missing, *group, _natural(meta.title), item.path)
 
-        return sorted(items, key=sort_key)
+        entries = [(_item(row), row["searchable"]) for row in self._rows(sql, params)]
+        if sort not in orders:
+            entries.sort(key=sort_key)
+        # Small shelves and one-off filtered CLI queries are cheap directly in SQL.
+        if terms or len(entries) < 256:
+            return [item for item, _ in entries]
+        listing = _Listing(version, entries)
+        with self._lock:
+            if not self._closed and self._db.total_changes == revision:
+                self._listing = listing
+        return listing.matches(())
 
     def set_favorite(self, book_id: int, favorite: bool) -> None:
         self._write("UPDATE books SET favorite=? WHERE id=?", (bool(favorite), book_id))
