@@ -243,7 +243,7 @@ def _render(
 
 
 def prepare_thumbnail(
-    image: Image.Image, width: int, height: int, method: str, *, enlarge=True
+    image: Image.Image, width: int, height: int, method: str, *, enlarge=True, night=False
 ) -> _Frame:
     """Prepare a reusable image for a box measured in terminal cells."""
     cw, ch = cell_size()
@@ -253,7 +253,7 @@ def prepare_thumbnail(
         scale = min(scale, 1)
     x = _Axis(max(1, round(image.width * scale)), width, cw)
     y = _Axis(max(1, round(image.height * scale)), height, ch)
-    return _render(_rgb(image), method, x, y)
+    return _render(_rgb(image), method, x, y, night=night)
 
 
 class Viewer:

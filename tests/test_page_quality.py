@@ -122,7 +122,9 @@ def test_night_paper_retains_color_and_does_not_mutate_the_source():
     picture = Picture(0)
     first = draw(viewer, picture)
     picture.adjust("D")
-    with pixels(draw(viewer, picture)) as im:
+    night = draw(viewer, picture)
+    assert prepare_thumbnail(original, 60, 15, "kitty", night=True).data == night.data
+    with pixels(night) as im:
         assert min(im.getpixel((100, 150))) >= 220
         assert max(im.getpixel((500, 150))) <= 30
         r, g, b = im.getpixel((300, 150))
