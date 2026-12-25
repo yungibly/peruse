@@ -8,6 +8,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import islice
 
 import regex
 from wcwidth import wcswidth
@@ -18,7 +19,8 @@ from .model import Block, Book, Position
 _UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")
 _GRAPHEME = regex.compile(r"\X")
 _BREAK = regex.compile(r"\p{Han}|\p{Hiragana}|\p{Katakana}|\p{Hangul}")
-_CLOSE = set("，。、！？：；》」』）】…")
+_OPEN = set("《「『（【〈〔〖")
+_CLOSE = set("，。、！？：；》」』）】〉〕〗…")
 
 
 def clean(text: str) -> str:
@@ -82,7 +84,11 @@ def _wrap(text: str, width: int, pre: bool) -> Iterator[tuple[int, int]]:
                 first += len(char)
                 continue
             last, used_at_break = i + len(char), used + cells(char)
-        elif not pre and _BREAK.match(char):
+        elif (
+            not pre
+            and (char in _OPEN or _BREAK.match(char))
+            and (not i or text[i - 1] not in _OPEN)
+        ):
             last, used_at_break = i, used
         cw = cells(char)
         if used + cw > width and i > first:
@@ -181,12 +187,31 @@ class Leaf:
     after: Position | None
 
 
+@dataclass(slots=True)
+class _Wrapped:
+    """Keep the iterator for a long paragraph so a first page or resize need
+    only reflow as far as the visible text. Earlier rows stay seekable.
+    """
+
+    rows: list[Row]
+    pending: Iterator[Row] | None
+
+    def through(self, offset: int):
+        # Keep one line of lookahead so even the last cached row is safe
+        # to use in a binary search and for testing a possible page break.
+        while self.pending is not None and (not self.rows or self.rows[-1].pos.offset <= offset):
+            before = len(self.rows)
+            self.rows.extend(islice(self.pending, 128))
+            if len(self.rows) - before < 128:
+                self.pending = None
+
+
 class Layout:
     """An LRU of wrapped blocks. A cursor is a source location, never a screen y."""
 
     def __init__(self, book: Book, width: int, compact: bool = False):
         self.book, self.width, self.compact = book, width, compact
-        self._cache: OrderedDict[tuple[int, int], list[Row]] = OrderedDict()
+        self._cache: OrderedDict[tuple[int, int], _Wrapped] = OrderedDict()
 
     def clamp(self, pos: Position) -> Position:
         s = min(max(0, pos.section), len(self.book.sections) - 1)
@@ -198,16 +223,19 @@ class Layout:
         blocks = self.book.sections[pos.section].blocks
         return blocks[pos.block] if blocks else Block("")
 
-    def _lines(self, pos: Position) -> list[Row]:
+    def _lines(self, pos: Position, *, end=False) -> _Wrapped:
         key = pos.section, pos.block
         if key in self._cache:
             self._cache.move_to_end(key)
-            return self._cache[key]
-        rows = list(wrap(self.block(pos), *key, self.width)) or [Row(Position(*key), "")]
-        self._cache[key] = rows
-        if len(self._cache) > 256:
-            self._cache.popitem(last=False)
-        return rows
+        else:
+            self._cache[key] = _Wrapped([], wrap(self.block(pos), *key, self.width))
+            if len(self._cache) > 256:
+                self._cache.popitem(last=False)
+        lines = self._cache[key]
+        lines.through(len(self.block(pos).text) if end else pos.offset)
+        if not lines.rows:
+            lines.rows.append(Row(Position(*key), ""))
+        return lines
 
     def _adjacent(self, pos: Position, direction: int) -> Position | None:
         s, b = pos.section, pos.block + direction
@@ -236,12 +264,15 @@ class Layout:
 
     def _walk(self, pos: Position, direction: int) -> Iterator[Row | None]:
         pos = self.clamp(pos)
-        rows = self._lines(pos)
+        lines = self._lines(pos)
+        rows = lines.rows
         i = max(0, bisect_right(rows, pos.offset, key=lambda r: r.pos.offset) - 1)
         while True:
             while 0 <= i < len(rows):
                 yield rows[i]
                 i += direction
+                if i == len(rows) and lines.pending is not None:
+                    lines.through(rows[-1].pos.offset)
             other = self._adjacent(pos, direction)
             if other is None:
                 break
@@ -249,7 +280,8 @@ class Layout:
             for _ in range(gap):
                 yield None
             pos = other
-            rows = self._lines(pos)
+            lines = self._lines(pos, end=direction < 0)
+            rows = lines.rows
             i = 0 if direction == 1 else len(rows) - 1
 
     def move(self, pos: Position, count: int, *, blanks: bool = False) -> Position:
@@ -334,10 +366,12 @@ class Layout:
                 if kind != "caption" or self.block(following.pos).kind != "caption":
                     return None
             elif i > cut:
-                lines = self._lines(last.pos)
-                short_stanza = kind == "verse" and len(lines) <= len(rows) // 2
+                lines = self._lines(following.pos)
+                short_stanza = (
+                    kind == "verse" and lines.pending is None and len(lines.rows) <= len(rows) // 2
+                )
                 if not short_stanza:
-                    if following.pos != lines[-1].pos or kind not in {"p", "quote", "verse"}:
+                    if following.pos != lines.rows[-1].pos or kind not in {"p", "quote", "verse"}:
                         return None
                     if i - cut >= 2:
                         return i  # Leave at least two lines on each page.

@@ -20,6 +20,15 @@ from .screen import Screen
 _SUPERSCRIPT = str.maketrans("0123456789+-=()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾")
 _SUBSCRIPT = str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎")
 
+# Keep ideographs and kana out of *every* part of a word, including the
+# middle of a run like "ABC雨が止む". \X then keeps their marks attached.
+_UNSPACED = r"[\p{Han}\p{Hiragana}\p{Katakana}ーｰ]"
+_LETTER = rf"(?!{_UNSPACED})(?=[\p{{L}}\p{{N}}])\X"
+_WORD = rf"(?:{_LETTER})+(?:['’](?:{_LETTER})+)*"
+_SELECTABLE = regex.compile(rf"{_WORD}|(?=\S)\X")
+_CJK_RUN = regex.compile(rf"{_UNSPACED}+")
+_OTHER_WORDS = regex.compile(r"[\p{L}\p{N}][\p{L}\p{N}\p{M}'’]*")
+
 
 @dataclass(frozen=True, slots=True)
 class Link:
@@ -85,6 +94,7 @@ class Reading:
         self.results = []
         self.result = -1
         self.match: tuple[Position, int] | None = None
+        self.match_end: Position | None = None
         self.select: int | None = None
         self.anchor: int | None = None
         self.word: int | None = None
@@ -264,14 +274,8 @@ class Reading:
         self.first_word = self.word = self.anchor = None
 
     def words(self, i: int):
-        # Select one ideograph, word or other visible grapheme at a time.
-        return [
-            m.span()
-            for m in regex.finditer(
-                r"\p{Han}|[\p{L}\p{M}\p{N}]+(?:['’][-\p{L}\p{M}\p{N}]+)*|(?=\S)\X",
-                self.rows[i].text,
-            )
-        ] or [(0, len(self.rows[i].text))]
+        text = self.rows[i].text
+        return [m.span() for m in _SELECTABLE.finditer(text)] or [(0, len(text))]
 
     def next_word(self, delta: int):
         if self.select is None or not self.rows:
@@ -353,6 +357,23 @@ class Reading:
             previous, prev_end = key, row.end
         return start, "\n".join(parts).strip()
 
+    @staticmethod
+    def reading_units(text: str) -> float:
+        """Approximate two Han or kana characters per word at the user's pace.
+
+        Use the same rate for scrolling and time remaining. Count ordinary
+        words separately in mixed prose and ignore punctuation between runs.
+        """
+        if text.isascii():
+            return len(text.split())
+        other, runs = _CJK_RUN.subn(" ", text)
+        if not runs:
+            return len(text.split())
+        # Each run was replaced by one space. Combining marks remain in
+        # 'other' but don't start a new word.
+        characters = len(text) - len(other) + runs
+        return characters / 2 + len(_OTHER_WORDS.findall(other))
+
     def estimate(self) -> str:
         if self.book.page:
             count = len(self.book.sections) - self.pos.section
@@ -395,7 +416,7 @@ class Reading:
                 last = stop.block if stop and i == stop.section else len(section.blocks)
                 for j in range(first, last):
                     offset = start.offset if (i, j) == (start.section, start.block) else 0
-                    self._words += len(section.blocks[j].text[offset:].split())
+                    self._words += self.reading_units(section.blocks[j].text[offset:])
         remaining = fraction - self.progress.fraction(self.pos)
         minutes = max(1, round(self._words * remaining / self.prefs.pace))
         if minutes < 60:
@@ -552,20 +573,17 @@ class Reading:
                 indent = max(0, (width - cells(row.text) - cells(row.prefix)) // 2)
             self._row(out, row, block, y, x + indent, width - indent, selected)
         if self.select is not None:
-            hints(
-                out,
-                1,
-                out.w - 2,
-                [
-                    ("Enter", "highlight"),
-                    ("a", "note"),
-                    ("Space", "release" if self.anchor is not None else "extend"),
-                    ("← →", "word"),
-                    ("d", "define"),
-                    ("y", "copy"),
-                    ("Esc", "back"),
-                ],
-            )
+            compact = out.w < 52
+            actions = [
+                ("Enter", "save" if compact else "highlight"),
+                ("Space", "release" if self.anchor is not None else "extend"),
+            ]
+            if not compact:
+                actions.extend([("← →", "word"), ("a", "note")])
+            if out.w >= 93:
+                actions.extend([("d", "define"), ("y", "copy")])
+            actions.extend([("Esc", "" if compact else "back"), ("?", "more")])
+            hints(out, 1, out.w - 2, actions)
         elif cleared:
             out.centered(out.h - 1, "Selection no longer fits", "muted")
         elif self.prefs.footer:
@@ -626,8 +644,11 @@ class Reading:
                 ranges.append((start, start + length, "mark", None))
         if self.match and self.select is None:
             p, length = self.match
-            if (pos.section, pos.block) == (p.section, p.block):
-                ranges.append((p.offset, p.offset + length, "hit", None))
+            end = self.match_end or Position(p.section, p.block, p.offset + length)
+            if pos.section == p.section and p.block <= pos.block <= end.block:
+                lo = p.offset if pos.block == p.block else 0
+                hi = end.offset if pos.block == end.block else len(block.text)
+                ranges.append((lo, hi, "hit", None))
         for span in block.spans:
             if span.end <= pos.offset or span.start >= row.end:
                 continue

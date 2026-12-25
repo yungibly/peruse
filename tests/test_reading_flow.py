@@ -171,6 +171,58 @@ def test_time_estimates_for_chapter_and_whole_book():
     assert reader.chapter_estimate() == reader.estimate() == "4 min left"
 
 
+def test_unspaced_prose_uses_the_same_pace_for_a_line_and_a_whole_book():
+    text = "雨が降る。日出東方！" * 120
+    book = Book(Metadata("雨"), [Section("雨", [Block(text)])])
+    reader = Reading(book, _item(book), Preferences(pace=60), [])
+    assert reader.reading_units("Rain on the sea.") == 4
+    assert reader.reading_units("The rain「雨が降る。」") == 4
+    assert reader.reading_units("雨が降る。") == 2
+    assert reader.reading_units("海" * 34) == 17
+    assert reader.estimate() == "8 min left"
+    reader.move_to(Position(0, 0, len(text) // 2))
+    assert reader.estimate() == "4 min left"
+
+
+def test_select_ideographs_and_kana_next_to_words_as_whole_graphemes():
+    units = [
+        "船",
+        "Lin’s",
+        "雨",
+        "が",
+        "止",
+        "ん",
+        "だ",
+        "。",
+        "ペ",
+        "ー",
+        "ジ",
+        "學󠄀",
+        "👩‍🔬",
+        "café",
+    ]
+    text = "".join(units)
+    book = Book(Metadata("Rain"), [Section("Rain", [Block(text)])])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.start_selection()
+    y, x, *_ = reader.text_points[0]
+    offset = 0
+    for i, unit in enumerate(units):
+        reader.next_word(1)
+        assert reader.quote() == (Position(0, 0, offset), unit)
+        for column in range(cells(unit)):
+            assert reader.word_at(y, x + column) == (0, i)
+        x += cells(unit)
+        offset += len(unit)
+    reader.select_words((0, 2), (0, 6))
+    reader.draw(screen := Screen(43, 13))
+    assert reader.quote() == (Position(0, 0, 6), "雨が止んだ")
+    footer = screen.text().splitlines()[-1]
+    assert "Space release" in footer and "Esc" in footer and "? more" in footer
+    assert screen.clicked(12, footer.index("?")) == ("hint", "?")
+
+
 def test_illustrations_auto_and_legacy_preference_migration(tmp_path, monkeypatch):
     with Library(tmp_path) as library:
         for old, expected in ((True, "On"), (False, "Off"), ("auto-missing", "Auto")):
