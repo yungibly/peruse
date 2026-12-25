@@ -205,6 +205,11 @@ def _encrypted(archive: ZipFile) -> set[str]:
     return {resolve("", node.get("URI", "")) for node in root.iter("CipherReference")}
 
 
+def full_image(name: str) -> str:
+    """Return the conventional sibling name of an EPUB thumbnail."""
+    return re.sub(r"(?i)[._-](?:th|thumb(?:nail)?|small)(?=\.[^./]+$)", "", name)
+
+
 def _group_parts(entries: list[Entry]) -> list[Entry]:
     """Recover a missing level in flat indexes where chapter numbers restart."""
     if any(entry.depth for entry in entries):
@@ -383,7 +388,25 @@ def _load(archive: ZipFile, fallback: str) -> Book:
         book.toc = _group_parts(entries)
     _index_illustrations(book)
     _collect_captions(flow)
-    book.image = image_loader(lambda key: member(archive, key, MAX_IMAGE))
+    # Some illustrated editions reference a tiny cover in both the OPF and
+    # the text. Prefer its full plate when both images are in the manifest.
+    images = {item.path for item in manifest.values() if item.media.startswith("image/")}
+    originals = {
+        name: full
+        for name in images
+        if (full := full_image(name)) != name and full in images and full not in encrypted
+    }
+    load = image_loader(lambda key: member(archive, key, MAX_IMAGE))
+
+    def image(key: str):
+        if original := originals.get(key):
+            try:
+                return load(original)
+            except BookError:
+                pass  # A missing or damaged original still has a usable thumbnail.
+        return load(key)
+
+    book.image = image
     book.close = archive.close
     return book
 

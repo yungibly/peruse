@@ -151,6 +151,41 @@ def test_spine_toc_notes_images_and_metadata(tmp_path, version, suffix):
         book.close()
 
 
+@pytest.mark.parametrize("original", ["present", "missing", "damaged", "unlisted", "encrypted"])
+def test_epub_cover_thumbnail_and_full_plate(tmp_path, original):
+    path = tmp_path / "plates.epub"
+    full = '<item id="full" href="art/cover.png" media-type="image/png"/>'
+    with ZipFile(path, "w") as archive:
+        archive.writestr(
+            "OPS/book.opf",
+            f"""<package><manifest>
+            <item id="front" href="front.xhtml" media-type="application/xhtml+xml"/>
+            <item id="cover" href="art/cover-th.png" media-type="image/png" properties="cover-image"/>
+            {full if original != "unlisted" else ""}
+            </manifest><spine><itemref idref="front"/></spine></package>""",
+        )
+        archive.writestr("OPS/front.xhtml", '<img alt="Front cover" src="art/cover-th.png"/>')
+        archive.writestr("OPS/art/cover-th.png", _picture())
+        if original != "missing":
+            data = io.BytesIO()
+            Image.new("RGB", (900, 700), "red").save(data, "PNG")
+            archive.writestr(
+                "OPS/art/cover.png", b"bad" if original == "damaged" else data.getvalue()
+            )
+        if original == "encrypted":
+            archive.writestr(
+                "META-INF/encryption.xml",
+                '<encryption><CipherReference URI="OPS/art/cover.png"/></encryption>',
+            )
+    book = ebooks.open_book(path)
+    try:
+        cover = book.sections[0].blocks[0]
+        assert cover.image == "OPS/art/cover-th.png"
+        assert book.image(cover.image).size == ((900, 700) if original == "present" else (9, 7))
+    finally:
+        book.close()
+
+
 def test_fallback_headings_and_encryption_diagnostic(tmp_path):
     path = tmp_path / "story.epub"
     _epub(path, nav=False)
