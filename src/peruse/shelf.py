@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import formats
+from .covers import Covers
 from .layout import clean
 from .library import Item, natural
 from .model import Position
@@ -87,6 +88,7 @@ class Shelf:
     def __init__(self, app):
         self.app = app
         self.db = app.db
+        self.covers = Covers(app)
         self.order = self.db.setting("sort", "recent")
         if self.order not in ORDER:
             self.order = "recent"
