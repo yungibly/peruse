@@ -21,7 +21,7 @@ def short_path(path: Path, width: int = 64) -> str:
 
 def book_format(item: Item) -> str:
     path = item.path
-    if path.suffix.lower() in {".gz", ".bz2", ".zip"} and path.with_suffix("").suffix:
+    if path.suffix.lower() in {".gz", ".bz2", ".xz", ".zip"} and path.with_suffix("").suffix:
         path = path.with_suffix("")
     return path.suffix[1:].upper()
 
@@ -94,11 +94,13 @@ class LibraryView(Panel):
         self.last_index = None
 
     def _hints(self, width: int) -> Hints:
+        current = self.current()
+        verb = "locate" if current and current.missing else "read"
         if self.field is not None:
             if not self.entries:
                 return [("Esc", "clear")]
             return [
-                ("Enter", "select" if self.shelf.marked else "read"),
+                ("Enter", "select" if self.shelf.marked else verb),
                 ("Tab", "keep results"),
                 ("Esc", "clear"),
             ]
@@ -114,8 +116,10 @@ class LibraryView(Panel):
             ]
         if not self.entries and self.shelf.filtered():
             return [("Esc", "reset"), ("f", "filter"), ("/", "find"), ("o", "open"), ("?", "more")]
+        if not self.entries:
+            return [("o", "open"), ("R", "folders"), ("?", "more"), ("q", "quit")]
         options = [
-            ("Enter", "read"),
+            ("Enter", verb),
             ("/", "find"),
             ("o", "open"),
             ("f", "filter"),

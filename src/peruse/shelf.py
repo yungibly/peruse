@@ -66,6 +66,8 @@ class Shelf:
         self.query = ""
         self.marked: set[int] = set()
         self.pending = False
+        self._quiet = False
+        self._queued = []
         self.errors: list[str] = []
         self.folder = Path(self.db.setting("folder", str(Path.cwd())))
         self.hidden = False
@@ -149,12 +151,12 @@ class Shelf:
         p.subtitle = "Scanning…" if self.pending else self.order.capitalize()
         if self.query and not p.field:
             p.subtitle = f"“{self.query}”"
-        if self.pending:
-            p.message = "Looking for books…"
-        elif self.query:
+        if self.query:
             p.message = "No matching books. Press Esc to clear the search."
         elif self.filtered():
             p.message = EMPTY.get(self.filter, "No books here. Press Esc for the full library.")
+        elif self.pending:
+            p.message = "Looking for books…"
         elif not items and p.field is None:
             self.welcome()
 
@@ -201,7 +203,39 @@ class Shelf:
         if self.marked:
             self.select()
             return
-        self.app.open(item.path)
+        resolved = self.db.resolve(item.id)
+        if resolved is None:
+            self.refresh()
+            self.app.say("Book removed from the library")
+            return
+        if not resolved.missing:
+            self.app.open(resolved.path)
+            return
+
+        def locate(value):
+            path = self._path(value)
+            parent = self.app.panel
+
+            async def reconnect():
+                try:
+                    await asyncio.to_thread(self.db.relocate, resolved.id, path)
+                finally:
+                    if self.app.notify == "Checking file…":
+                        self.app.say("")
+                if self.app.running and self.app.panel is parent:
+                    self.refresh(resolved.id)
+                    self.app.open(path)
+
+            self.app.say("Checking file…")
+            self.app.run_task(reconnect())
+
+        self.app.prompt(
+            "Locate missing book",
+            locate,
+            placeholder="Path to the original file",
+            body=f"{resolved.meta.title}\n{short_path(resolved.path, 38)}",
+            verb="resume",
+        )
 
     def browse(self, path: Path | None = None, *, replace=False, focus=None):
         path = path or self.folder
@@ -288,18 +322,22 @@ class Shelf:
             verb="open",
         )
 
-    def go(self, value):
+    def _path(self, value):
         value = value.strip()
         if not value:
-            return
+            raise ValueError("Enter a file or folder path.")
         if value[0] in "'\"" and value.endswith(value[0]):
             value = value[1:-1]
         try:
             path = Path(value).expanduser()
         except RuntimeError:
             raise ValueError("Cannot resolve this home directory.") from None
-        if not path.is_absolute():
-            path = self.folder / path
+        return path if path.is_absolute() else self.folder / path
+
+    def go(self, value):
+        if not value.strip():
+            return
+        path = self._path(value)
         if path.is_dir():
             self.browse(path.resolve(), replace=self.app.panel.tag == "files")
         else:
@@ -330,11 +368,19 @@ class Shelf:
             "Add folder and track changes",
         )
 
-    def scan(self, paths=(), quiet=False):
+    def scan(self, paths=(), quiet=False, *, previous=None):
+        paths = tuple(paths)
         if self.pending:
-            self.app.say("A scan is already running")
+            # A background refresh can still be running when a user adds a
+            # folder or explicitly asks us to check again. Keep those requests.
+            if not quiet:
+                request = (paths, previous)
+                if request not in self._queued:
+                    self._queued.append(request)
+                self.app.say("Queued for the next scan")
             return
         self.pending = True
+        self._quiet = quiet
         if paths:
             self.filter, self.collection, self.group = "all", None, None
             self.show()
@@ -343,11 +389,31 @@ class Shelf:
         elif not quiet:
             self.app.say("Looking for books…")
 
+        def progress(checked, added):
+            p = self.app.panel
+            if not self.pending or not p or p.tag != "shelf" or self.query:
+                return
+            # Make the first results usable during a long import. Rebuilding
+            # the whole list on every progress report would be quadratic.
+            if added and not p.entries and not self.filtered():
+                self.refresh()
+            p.subtitle = f"Scanning…  {checked:,} checked"
+            self.app.changed.set()
+
         async def work():
             try:
                 if not self.app.running:
                     return
-                result = await asyncio.to_thread(self.db.scan, paths)
+                loop = asyncio.get_running_loop()
+
+                def report(checked, added):
+                    loop.call_soon_threadsafe(progress, checked, added)
+
+                result = await asyncio.to_thread(self.db.scan, paths, progress=report)
+                if result.cancelled:
+                    return
+                if previous and not result.errors and paths[0] in self.db.roots():
+                    self.db.untrack(previous)
                 self.errors = result.errors
                 if not quiet or result.added or result.moved:
                     parts = [
@@ -364,6 +430,8 @@ class Shelf:
                         source = Path(paths[0])
                         parts.insert(0, "Tracking " + (source.name or str(source)))
                     if result.errors:
+                        if previous:
+                            parts.append("Previous folder kept")
                         parts.append(f"{len(result.errors)} skipped · E for details")
                     self.app.say("   ".join(parts) or "Library up to date", 5)
             finally:
@@ -375,6 +443,9 @@ class Shelf:
                     self.show()
                 elif p and p.tag == "folders":
                     self.folders(replace=True)
+                if self._queued and self.app.running:
+                    targets, old = self._queued.pop(0)
+                    self.scan(targets, previous=old)
 
         self.app.run_task(work())
 
@@ -387,9 +458,38 @@ class Shelf:
         roots = self.db.roots()
         items = self.db.items()
         entries = []
+        offline = set()
         for root in roots:
-            count = sum(item.path.is_relative_to(root) for item in items)
-            entries.append(PathChoice(short_path(root), root, right=str(count), keywords=str(root)))
+            try:
+                online = root.is_dir()
+            except OSError:
+                online = False
+            if online:
+                state = str(sum(item.path.is_relative_to(root) for item in items))
+            else:
+                offline.add(root)
+                state = "Offline"
+            entries.append(PathChoice(short_path(root), root, right=state, keywords=str(root)))
+
+        def relocate():
+            old = panel.current()
+            if old not in offline:
+                self.app.say("Choose an offline folder to relocate")
+                return
+
+            def submit(value):
+                path = self._path(value).resolve()
+                if not path.is_dir():
+                    raise ValueError(f"Cannot find folder {path}")
+                self.scan([path], previous=old if old != path else None)
+
+            self.app.prompt(
+                "Relocate tracked folder",
+                submit,
+                placeholder="New folder path",
+                body=f"Previous folder\n{short_path(old, 38)}",
+                verb="track",
+            )
 
         def stop():
             path = panel.current()
@@ -398,6 +498,11 @@ class Shelf:
 
             def untrack():
                 self.db.untrack(path)
+                # A running automatic scan took its snapshot before this
+                # change. Avoid importing more files from the removed root.
+                if self.pending and self._quiet:
+                    self.db.cancel_scan()
+                self._queued = [q for q in self._queued if path not in q[0] and path != q[1]]
                 if panel.parent and panel.parent.tag == "files" and panel.parent.directory == path:
                     panel.parent.tracked = False
                 if not self.db.roots() and panel.parent and panel.parent.tag == "welcome":
@@ -410,23 +515,33 @@ class Shelf:
                 f"Stop scanning {path}? Books stay in the library.", untrack, "Stop tracking"
             )
 
+        footer = [
+            ("Enter", "view"),
+            ("o", "add"),
+            ("r", "refresh"),
+            ("D", "stop tracking"),
+            ("Esc", "back"),
+        ]
+        if offline:
+            footer = [
+                ("Enter", "view"),
+                ("m", "relocate"),
+                ("D", "stop"),
+                ("r", "refresh"),
+                ("o", "add"),
+                ("Esc", "back"),
+            ]
         panel = Panel(
             "Tracked folders",
             "folders",
             lambda path: self.scope(group=("Tracked", path)),
             entries,
-            footer=[
-                ("Enter", "view"),
-                ("o", "add"),
-                ("r", "refresh"),
-                ("D", "stop tracking"),
-                ("Esc", "back"),
-            ]
-            if roots
-            else [("o", "add folder"), ("Esc", "back")],
+            footer=footer if roots else [("o", "add folder"), ("Esc", "back")],
             message="Press o to browse, then a inside the folder to track it.",
-            actions={"D": stop, "o": self.browse, "r": self.scan},
+            actions={"D": stop, "o": self.browse, "r": self.scan, "m": relocate},
         )
+        if replace and (current := self.app.panel.current()) in roots:
+            panel.index = roots.index(current)
         self.app.present(panel, replace=replace)
 
     def select(self):
@@ -482,7 +597,11 @@ class Shelf:
                 entries.append(Choice("Clear selection", self.marked.clear))
             else:
                 entries[0:0] = [
-                    Choice("Read", lambda: self.open(current), right="Enter"),
+                    Choice(
+                        "Locate missing book…" if current.missing else "Read",
+                        lambda: self.open(current),
+                        right="Enter",
+                    ),
                     Choice("Book details", self.details, right="i"),
                 ]
                 entries.extend(

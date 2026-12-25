@@ -92,6 +92,79 @@ async def test_picker_paste_natural_order_back_and_visible_tracking(app, tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_rapid_refresh_and_untrack_during_background_scan(app, tmp_path):
+    root = tmp_path / "Books"
+    book(root / "story.md", "Story")
+    app.db.scan([root])
+    app.start()
+    assert app.shelf.pending
+    press(app, "r", "R", "D", "down", "enter")
+    book(root / "new.md", "New story")
+    await settle(app)
+    assert not app.db.roots() and len(app.db.items()) == 1
+    assert not app.shelf.pending and app.notify == "Library up to date"
+
+
+@pytest.mark.asyncio
+async def test_relocate_offline_folder_during_background_scan(app, tmp_path):
+    root = tmp_path / "Reading"
+    original = book(root / "stories" / "novel.md", "Winter")
+    app.db.scan([root])
+    item = app.db.find(original)
+    app.db.save(item.id, Position(0, 1), 0.4, 180)
+    app.db.set_shelf(item.id, "Fiction")
+    mark = app.db.annotate(item.id, "bookmark", Position(0, 1))
+    renamed = root.rename(tmp_path / "New reading")
+    app.start()
+    assert "Offline" in press(app, "R") and "m relocate" in draw(app)
+    press(app, "m")
+    app.handle("paste", str(renamed))
+    press(app, "enter")
+    await settle(app)
+    assert app.db.roots() == [renamed] and app.panel.tag == "shelf"
+    record = app.db.get(item.id)
+    assert not record.missing and record.path == renamed / "stories" / original.name
+    assert record.pos == Position(0, 1) and record.seconds == 180
+    assert app.db.annotations(item.id) == [mark] and app.db.shelves(item.id) == ["Fiction"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_book_missing_on_start_and_available_after_refresh(app, tmp_path):
+    path = book(tmp_path / "read.md", "A story")
+    item = app.db.add(path)
+    hidden = path.rename(tmp_path / "temporarily away")
+    app.start()
+    assert "Missing" in await settle(app)
+    assert app.db.get(item.id).missing and not app.db.roots()
+    hidden.rename(path)
+    press(app, "r")
+    assert "Missing" not in await settle(app)
+    assert not app.db.get(item.id).missing
+
+
+@pytest.mark.asyncio
+async def test_locating_one_book_rejects_a_mismatch_and_resumes_the_original(app, tmp_path):
+    item = app.db.add(book(tmp_path / "Books" / "old.md", "Winter"))
+    app.db.save(item.id, Position(0, 1), 0.25)
+    mark = app.db.annotate(item.id, "bookmark", Position(0, 1))
+    other = book(tmp_path / "New folder" / "other.md", "Spring")
+    moved = item.path.rename(other.with_name("original.md"))
+    app.start()
+    await settle(app)
+    assert "Locate missing book" in press(app, "enter")
+    app.handle("paste", str(other))
+    press(app, "enter")
+    assert "differs from the original" in await settle(app)
+    assert app.db.get(item.id).missing and not app.db.find(other)
+    press(app, "escape", "enter")
+    app.handle("paste", str(moved))
+    press(app, "enter")
+    await settle(app)
+    assert app.reader.item.id == item.id and app.reader.item.path == moved
+    assert app.db.annotations(item.id) == [mark]
+
+
+@pytest.mark.asyncio
 async def test_interactive_scopes_search_and_mouse_actions(app, tmp_path):
     first, second, third = [
         app.db.add(book(tmp_path / name, title), Metadata(title, author, series=series))
