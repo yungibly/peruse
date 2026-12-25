@@ -54,7 +54,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/unpacked"
           ext=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            unzip -q dist/*.zip -d "$RUNNER_TEMP/unpacked"
+            python -m zipfile -e dist/*.zip "$RUNNER_TEMP/unpacked"
             ext=".exe"
           else
             tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/unpacked"

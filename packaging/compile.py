@@ -1,8 +1,10 @@
 """Build a relocatable, native Peruse directory for the host platform."""
 
 import os
+import shutil
 import subprocess
 import sys
+from importlib.metadata import distribution
 from pathlib import Path
 
 # Compile Peruse itself. Keep third-party Python code in its original bytecode
@@ -36,6 +38,10 @@ def build():
         "--update-check=never",
         "--assume-yes-for-downloads",
         "--lto=no",
+        # MuPDF embeds a ZIP inside its ELF data. Nuitka interprets that
+        # as a trailing ZIP overlay, truncating ELF sections before patchelf.
+        # This library needs no RPATH changes. Copy the wheel file verbatim.
+        *(["--noinclude-dlls=libmupdf.so.*"] if sys.platform == "linux" else []),
         "--jobs=4",
         "--include-package=peruse",
         "--include-data-files=src/peruse/the-night-ferry.md=the-night-ferry.md",
@@ -48,6 +54,10 @@ def build():
         "packaging/launcher.py",
     ]
     subprocess.run(command, cwd=root, check=True)
+    if sys.platform == "linux":
+        package = distribution("pymupdf").locate_file("pymupdf")
+        (library,) = package.glob("libmupdf.so.*")
+        shutil.copy(library, root / "build/native/launcher.dist")
 
 
 if __name__ == "__main__":
