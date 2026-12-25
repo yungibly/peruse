@@ -21,7 +21,12 @@ from .shelfviews import (
     short_path,
 )
 
-DEMO = Path(__file__).with_name("the-night-ferry.md")
+# Nuitka keeps the sample beside the executable, whose name is also
+# "peruse". A source or wheel install keeps it in the Python package.
+_DATA = Path(__file__).parent
+if "__compiled__" in globals():
+    _DATA = _DATA.parent
+DEMO = _DATA / "the-night-ferry.md"
 ORDER = ["recent", "title", "author", "series", "progress", "added"]
 FILTER = ["all", "reading", "new", "favorites", "finished", "missing"]
 GROUPS = {

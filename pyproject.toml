@@ -1,10 +1,12 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "peruse-reader"
-version = "0.2.0"
+version = "0.3.0"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
 description = "A quiet terminal reader for books, documents, and comics"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -34,6 +36,7 @@ Repository = "https://github.com/yungibly/peruse"
 packages = ["src/peruse"]
 
 [dependency-groups]
+native = ["nuitka==4.4.4", "ordered-set>=4.1", "patchelf>=0.17; sys_platform == 'linux'"]
 dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.11", "pyte>=0.8.2", "pexpect>=4.9"]
 
 [tool.pytest.ini_options]
