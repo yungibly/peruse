@@ -10,6 +10,8 @@ Peruse saves your position periodically and when you leave a book. A plain `peru
 
 On the first open, Peruse looks for the EPUB start-of-text landmark or guide. It can also recognize the opening of many Project Gutenberg books and separate a trailing license from reading progress. **Home** goes to the front, **J** to the start of the text. You can still search the whole file, browse the contents and read the license from the completion menu.
 
+Some illustrated editions include the captions but omit the plates. When Peruse can identify these detached captions, it puts them in **Illustration captions** in the contents. Follow a caption with **Enter** to return to the relevant passage. Actual illustrations remain available.
+
 ## Getting around
 
 | In a book | Action |
@@ -42,11 +44,19 @@ In a text field, use **↑** and **↓** to choose a result or move between line
 
 The wheel scrolls the book. In terminals at least 72 cells wide, click the outer two cells on either side of a text page to turn back or forward. Footer shortcuts are clickable. Right-click the margin for commands.
 
+**g** opens a ruler showing your current position. Click anywhere along it to jump, or type a chapter number, a page number for a paged document, or a percentage such as `45%`. **u** takes you back.
+
+### Keep your place
+
+Press **V** to bring one paragraph or stanza into focus. Use **↓ ↑** or **j k** to step through it, including shorter stops in long paragraphs. **Space** still turns a whole page. **V** returns to normal reading. If you leave while focused, Peruse saves that passage. Dimming only lasts for this session.
+
 ### Finding a passage
 
 ![Search results for keeper with the selected passage in context](search.png)
 
-Press **/** and type a few words. Results begin near your current place. Move through previews with **↑ ↓**, then press **Enter** to go there. Press **/** again to revisit the list or type a new query. Cancelling with **Esc** keeps the previous results available to **n** and **N**.
+Press **/** and type a few words. Results begin near your current place. Use **↑ ↓** to preview a match on the page and **Tab** to switch between the page and the result list. Pictures and very short windows use the list. **Esc** cancels the preview without moving you or replacing your last search.
+
+Press **Enter** to keep reading at a match. **n** and **N** step through the results. One **u** returns to your original passage even after visiting several matches. **/** reopens the last search so you can browse it again or type a new one.
 
 Plain search ignores case, Latin accents, discretionary hyphens and differences in whitespace. It matches straight and curly quotation marks, canonically equivalent Unicode spellings and phrases across paragraphs in the same section. Regular expressions run on individual source blocks. Large searches use compact position records, with a limit of one million hits. Expensive regular expressions time out.
 
@@ -90,6 +100,8 @@ Use **o** to open the file browser. **Enter** descends into a folder or opens a 
 | **D** | Forget a book, including its reading history and notes, after confirmation |
 
 To organize a series, press **f**, choose the series, press **X** and then **S**. Favorites, finished status and forgetting also work on selections. **e** → **Mark unread** resets progress while keeping notes, bookmarks and reading time. A book can belong to several shelves. Empty shelves disappear.
+
+If there’s space, the library shows a few lines from the selected book where you stopped. Peruse saves this short excerpt locally with your reading position. It never needs to open a book or run OCR to fill in the library. Marking a book unread clears its saved excerpt.
 
 A book that disappears stays in the library marked missing. If it has moved outside the tracked folders, press **Enter** on the missing entry and paste its new path. Peruse verifies that the contents match before moving your history. A rescan can find an identical file in a tracked folder or beside the original. Separate copies stay separate while both exist.
 
