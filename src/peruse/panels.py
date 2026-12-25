@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from bisect import bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as factory
@@ -22,6 +24,7 @@ SMALL_MENUS = {
     "group",
     "sort",
     "folders",
+    "finished",
 }
 
 
@@ -57,6 +60,8 @@ def hints(out: Screen, left: int, width: int, pairs: Hints, y: int | None = None
         if desc:
             x = out.put(y, x, " " + desc, "muted", left + width - x)
         out.target(y, start, x - start, ("hint", key))
+        if key in {"← →", "↑ ↓"}:
+            out.target(y, start, 2, ("key", "left" if key == "← →" else "up"))
         x += gap
 
 
@@ -64,12 +69,63 @@ def hints(out: Screen, left: int, width: int, pairs: Hints, y: int | None = None
 class Field:
     value: str = ""
     cursor: int = -1
+    initial: str = factory(init=False)
+    _width: int = factory(init=False, default=0)
+    _goal: tuple[int, int] | None = factory(init=False, default=None)
 
     def __post_init__(self):
         if self.cursor < 0:
             self.cursor = len(self.value)
+        self.initial = self.value
+
+    def wrapped(self, width):
+        """Wrap a prompt, preserving offsets even in repeated or trailing spaces."""
+        if self._width != width:
+            self._width, self._goal = width, None
+        text = clean(self.value)
+        rows = []
+        start = used = 0
+        space = -1
+        for i, char in clusters(text):
+            used += cells(char)
+            if char == " ":
+                space, consumed = i, used
+            if used > width:
+                if space > start:
+                    end, following = space, space + 1
+                    used -= consumed
+                else:
+                    end = following = i
+                    used = cells(char)
+                rows.append(Row(Position(offset=start), text[start:end]))
+                start = following
+        rows.append(Row(Position(offset=start), text[start:]))
+        caret = bisect_right(rows, self.cursor, key=lambda row: row.pos.offset) - 1
+        return rows, caret
+
+    def move_row(self, distance):
+        rows, index = self.wrapped(self._width)
+        target = index + distance
+        if not 0 <= target < len(rows):
+            return
+        if self._goal and self._goal[0] == self.cursor:
+            column = self._goal[1]
+        else:
+            row = rows[index]
+            column = cells(row.text[: self.cursor - row.pos.offset])
+        row = rows[target]
+        prefix = cut(row.text, column)
+        # On a hard wrap the end offset belongs to the following line.
+        if target + 1 < len(rows) and row.end == rows[target + 1].pos.offset and prefix == row.text:
+            prefix = prefix[: max((i for i, _ in clusters(prefix)), default=0)]
+        self.cursor = row.pos.offset + len(prefix)
+        self._goal = self.cursor, column
 
     def type(self, key: str, paste: str = "") -> bool:
+        if self._width and key in {"up", "down", "c-p", "c-n"}:
+            self.move_row(-1 if key in {"up", "c-p"} else 1)
+            return True
+        self._goal = None
         s, i = self.value, self.cursor
         if key in {"home", "c-a"}:
             i = 0
@@ -140,6 +196,16 @@ def tail(text, width):
     return text[start:]
 
 
+def _excerpt_end(text, width):
+    """Mark a continuation, preferring a nearby whole word when clipping."""
+    part = cut(text, width - 1)
+    if len(part) < len(text) and not text[len(part)].isspace():
+        boundary = part.rfind(" ", max(0, len(part) - 8))
+        if boundary > 0:
+            part = part[:boundary]
+    return part.rstrip() + "…"
+
+
 @dataclass
 class Choice:
     label: str
@@ -160,12 +226,19 @@ class Choice:
         # Leave room for the match even when the preceding text is CJK.
         room = max(0, min(space // 3, space - cells(word) - 1))
         if cells(before) > room:
-            before = "…" + tail(before, room - 1) if room else ""
+            fragment = tail(before, room - 1)
+            if fragment and not before[-len(fragment) - 1].isspace():
+                split = fragment.find(" ", 0, 8)
+                if split >= 0:
+                    fragment = fragment[split + 1 :]
+            before = "…" + fragment.lstrip() if room else ""
         end = x + space
         style = "bold" if focus else ""
         x = out.put(y, x, before, style)
         x = out.put(y, x, word, "hit" if focus else "accent bold underline", end - x)
-        out.put(y, x, after, style, end - x, shorten=True)
+        if cells(after) > end - x:
+            after = _excerpt_end(after, end - x)
+        out.put(y, x, after, style, end - x)
 
 
 @dataclass
@@ -231,9 +304,19 @@ class Panel:
                 if matches(q, f"{e.label} {e.detail} {e.keywords} {e.right}")
             ]
             if self.tag == "commands":
-                options.sort(
-                    key=lambda entry: not entry.label.casefold().startswith(q.strip().casefold())
-                )
+                # "note" should find Add note before notes and footnote.
+                query = q.strip().casefold()
+
+                def rank(entry):
+                    label = entry.label.casefold()
+                    words = re.findall(r"\w+", label)
+                    return (
+                        query not in words,
+                        not any(word.startswith(query) for word in words),
+                        not label.startswith(query),
+                    )
+
+                options.sort(key=rank)
             return options
         return self.entries
 
@@ -247,8 +330,12 @@ class Panel:
         self.index = min(self.limit, max(0, self.index + delta))
 
     def draw(self, out: Screen):
+        if self.prompt:
+            editor = Editor(self, out)
+            editor.draw(out, (out.h - editor.height) // 2)
+            return
         width = min(78, out.w - (6 if out.w >= 60 else 2))
-        if self.tag in SMALL_MENUS or self.tag in {"commands", "confirm", "prompt", "message"}:
+        if self.tag in SMALL_MENUS or self.tag in {"commands", "confirm", "message"}:
             width = min(width, 64)
         if self.tag == "welcome":
             width = min(width, 52)
@@ -259,9 +346,8 @@ class Panel:
         if self.tag == "welcome":
             top = max(0, (out.h - 10) // 2)
             bottom = min(bottom, top + len(options) * 3 + 3)
-        elif self.tag in {"confirm", "prompt"} and out.h > 12:
-            text = self.message if self.tag == "confirm" else self.body
-            height = min(out.h - 2, 8 + len(list(wrap(Block(text), 0, 0, width))))
+        elif self.tag == "confirm" and out.h > 12:
+            height = min(out.h - 2, 8 + len(list(wrap(Block(self.message), 0, 0, width))))
             top = (out.h - height) // 2
             bottom = out.h - top - 1
         elif (
@@ -274,7 +360,7 @@ class Panel:
             bottom = top + len(options) + 3
         y = top
         right = self.subtitle
-        if not right and not self.prompt and not self.body and options and self.tag != "welcome":
+        if not right and not self.body and options and self.tag != "welcome":
             right = f"{min(len(options), self.index + 1)} / {len(options)}"
         if cells(right) > width // 2:
             right = cut(clean(right), width // 2, "…")
@@ -282,7 +368,7 @@ class Panel:
         out.put(y, left + width - cells(right), right, "muted")
         y += 2 if out.h >= 16 else 1
         if self.field is not None:
-            out.put(y, left, "› ", "accent")
+            out.put(y, left, "/ ", "accent")
             self.field.draw(out, y, left + 2, width - 2, self.placeholder)
             y += 2 if out.h >= 16 else 1
         if self.tag == "confirm":
@@ -340,16 +426,94 @@ class Panel:
             if preview:
                 excerpt = self.preview(options[self.index].value)
                 excerpt.draw(out, y + 1, left + 2, width - 2, extra - 2)
-        elif not self.prompt:
-            for line in wrap(Block(self.message), 0, 0, width):
+        else:
+            message = self.message
+            if self.field and self.filtered and self.field.value.strip():
+                message = "No matches"
+            for line in wrap(Block(message), 0, 0, width):
                 if y >= bottom:
                     break
                 out.put(y, left, line.text, "muted")
                 y += 1
         footer = self.footer
-        if self.field and self.filtered and not self.prompt and self.tag != "commands":
+        if self.field and self.filtered and self.tag != "commands":
             footer = [("Enter", "choose"), ("↑ ↓", "select"), ("Esc", "clear")]
+            if self.tag == "marks":
+                footer = [("Enter", "go"), ("Tab", "actions"), ("Esc", "clear")]
+                if width < 31:
+                    footer = [("Tab", "actions"), ("Esc", "clear")]
         hints(out, left, width, footer, bottom)
+
+
+def _heading(out, y, left, width, title, controls):
+    gap = 2 if width >= 35 else 1
+    end = left + width - sum(cells(label) for label, _ in controls)
+    end -= gap * max(0, len(controls) - 1)
+    x = out.put(y, left, title, "bold", end - left - 1, shorten=True)
+    if end - x > 5:
+        out.put(y, x + 2, "─" * (end - x - 4), "muted")
+    for label, key in controls:
+        action = ("key", key) if key else None
+        end = out.put(y, end, label, "muted", action=action) + gap
+
+
+class Editor:
+    """One word-wrapped prompt for composing and revisiting notes."""
+
+    def __init__(self, panel: Panel, out: Screen, *, inline=False):
+        self.panel = panel
+        # At the normal 68-cell measure, a selected line and its quote
+        # marker fit without pushing the final word onto a line of its own.
+        self.width = min(70, out.w - 4)
+        self.gap = int(out.h >= 18)
+        # Keep a cell for the cursor after a line that fits exactly.
+        self.rows, self.caret = panel.field.wrapped(self.width - 3)
+        quote = (
+            [row.text for row in wrap(Block(panel.body), 0, 0, self.width - 2)]
+            if panel.body
+            else []
+        )
+        self.quote = quote[: min(3, out.h // 6)]
+        if len(quote) > len(self.quote):
+            self.quote[-1] = _excerpt_end(self.quote[-1], self.width - 2)
+        overhead = 2 + len(self.quote) + self.gap * 2
+        available = out.h // 3 if inline else out.h - overhead - self.gap * 2
+        self.count = min(len(self.rows), max(1, available))
+        self.height = overhead + self.count
+        # Stay still while the caret moves within the visible lines.
+        panel.first = max(
+            self.caret + 1 - self.count,
+            min(panel.first or 0, self.caret, len(self.rows) - self.count),
+        )
+
+    def draw(self, out, top):
+        panel, width = self.panel, self.width
+        left = (out.w - width) // 2
+        first = panel.first
+        controls = []
+        if len(self.rows) > self.count:
+            controls = [(f"{self.caret + 1}/{len(self.rows)}", None)]
+        _heading(out, top, left, width, panel.title, controls)
+        y = top + 1
+        for line in self.quote:
+            out.put(y, left, "│", "muted")
+            out.put(y, left + 2, line, "italic")
+            y += 1
+        y += self.gap
+        field = panel.field
+        for i in range(first, first + self.count):
+            row = self.rows[i]
+            if i == first:
+                out.put(y, left, "›", "accent bold")
+            if field.value:
+                out.put(y, left + 2, row.text)
+            else:
+                out.put(y, left + 2, panel.placeholder, "muted", width - 2, shorten=True)
+            field.targets(out, y, left + 2, width - 2, row.pos.offset, row.text)
+            if i == self.caret:
+                out.cursor = y, left + 2 + cells(row.text[: field.cursor - row.pos.offset])
+            y += 1
+        hints(out, left, width, panel.footer, y + self.gap)
 
 
 def reading_panel(out: Screen, panel: Panel, measure: int):
@@ -371,7 +535,7 @@ def reading_panel(out: Screen, panel: Panel, measure: int):
         0,
     )
     original_footer = out.lines[-1].copy()
-    title_right = ""
+    controls = []
     is_note = panel.tag == "footnote"
     is_settings = panel.tag == "settings"
     if is_note:
@@ -380,31 +544,25 @@ def reading_panel(out: Screen, panel: Panel, measure: int):
         panel.page_size = count
         panel.limit = len(lines) - count
         panel.move(0)
-        title_right = "Esc back"
-        if panel.limit and width >= 35:
-            title_right = (
-                f"{panel.index + 1}–{panel.index + count} of {len(lines)}   ↑ ↓   Esc back"
-            )
+        if panel.limit:
+            span = f"{panel.index + 1}–{panel.index + count}"
+            if width >= 35:
+                controls.append((f"{span} of {len(lines)}", None))
+            elif width >= 24:
+                controls.append((f"{span}/{len(lines)}", None))
+            controls.extend([("↑", "up"), ("↓", "down")])
+        controls.append(("Esc" if width < 35 else "Esc back", "escape"))
         height = 1 + count + spaced
     elif panel.prompt:
-        rows = list(wrap(Block(panel.field.value or " ", "pre"), 0, 0, width))
-        caret = next(
-            (i for i, row in enumerate(rows) if panel.field.cursor < row.end), len(rows) - 1
-        )
-        if rows and cells(rows[caret].text) == width - 2 and panel.field.cursor == rows[caret].end:
-            rows.append(Row(Position(0, 0, panel.field.cursor), ""))
-            caret += 1
-        quote = list(wrap(Block(panel.body), 0, 0, width - 2)) if panel.body else []
-        quote = quote[: min(3, out.h // 6)]
-        count = min(len(rows), max(1, out.h // 3))
-        height = 2 + len(quote) + count + spaced * 2
+        editor = Editor(panel, out, inline=True)
+        height = editor.height
     else:
         count = min(len(options), max(2, out.h // 4 - 1))
         height = 2 + count + spaced * 2
         panel.page_size, panel.limit = count, len(options) - 1
         panel.move(0)
-        if is_settings:
-            title_right = f"{panel.index + 1} / {len(options)}"
+        if is_settings or count < len(options):
+            controls.append((f"{panel.index + 1} / {len(options)}", None))
 
     top = out.h - height
     if top < 3:
@@ -426,8 +584,16 @@ def reading_panel(out: Screen, panel: Panel, measure: int):
     # Scroll the view just enough to keep the active passage visible.
     shift = max(0, anchor + 1 - context_end)
     if shift:
-        while shift < min(top, anchor - 3) and out.lines[shift] and out.lines[shift - 1]:
-            shift += 1
+        # Start at a paragraph break if one is nearby. A full page of prose
+        # may have no break at all. Keep the last reference in view and never
+        # shrink the screen by slicing past the final row.
+        limit = min(out.h - context_end, anchor - 3)
+        for y in range(shift, limit):
+            if not out.lines[y]:
+                shift = y + 1
+                break
+            if not out.lines[y - 1]:
+                break
         # clear_row mutates its list, so a shifted row must have its own list.
         out.lines[:context_end] = [row.copy() for row in out.lines[shift : shift + context_end]]
         out.graphics.clear()
@@ -437,55 +603,33 @@ def reading_panel(out: Screen, panel: Panel, measure: int):
     if is_settings and out.h > 15:
         out.clear_row(top - 2)
         out.lines[top - 2] = original_footer
-    for y in range(top):
-        out.target(y, 0, out.w, ("key", "escape"))
+    if not panel.prompt or panel.field.value == panel.field.initial:
+        for y in range(top):
+            out.target(y, 0, out.w, ("key", "escape"))
+
+    if panel.prompt:
+        editor.draw(out, top)
+        return
 
     right = left + width
-    end = right - cells(title_right)
-    x = out.put(top, left, panel.title, "bold", end - left - 1, shorten=True)
-    if end - x > 5:
-        out.put(top, x + 2, "─" * (end - x - 4), "muted")
-    out.put(top, end, title_right, "muted", action=("key", "escape") if is_note else None)
+    _heading(out, top, left, width, panel.title, controls)
     y = top + 1
     if is_note:
         for line in lines[panel.index : panel.index + count]:
             out.put(y, left, line.text, "italic")
             y += 1
         return
-    if panel.prompt:
-        for row in quote:
-            out.put(y, left, "│", "muted")
-            out.put(y, left + 2, row.text, "italic", width - 2)
-            y += 1
-        y += spaced
-        start = max(0, caret + 1 - count)
-        field = panel.field
-        for i in range(start, start + count):
-            row = rows[i]
-            if i == start:
-                out.put(y, left, "›", "accent bold")
-            if field.value:
-                out.put(y, left + 2, row.text)
-            else:
-                out.put(y, left + 2, panel.placeholder, "muted", width - 2, shorten=True)
-            field.targets(
-                out, y, left + 2, width - 2, row.pos.offset, row.text if field.value else ""
-            )
-            if i == caret:
-                out.cursor = y, left + 2 + cells(row.text[: field.cursor - row.pos.offset])
-            y += 1
-    else:
-        y += spaced
-        start = min(len(options) - count, max(0, panel.index - count // 2))
-        for i in range(start, start + count):
-            e = options[i]
-            focus = panel.index == i
-            style = "accent bold" if focus else ""
-            if focus:
-                out.put(y, left, "›", style)
-            position = right - cells(e.right)
-            out.put(y, left + 2, e.label, style, position - left - 3, shorten=True)
-            out.put(y, position, e.right, style or "muted")
-            out.target(y, left, width, ("choice", i))
-            y += 1
+    y += spaced
+    start = min(len(options) - count, max(0, panel.index - count // 2))
+    for i in range(start, start + count):
+        e = options[i]
+        focus = panel.index == i
+        style = "accent bold" if focus else ""
+        if focus:
+            out.put(y, left, "›", style)
+        position = right - cells(e.right)
+        out.put(y, left + 2, e.label, style, position - left - 3, shorten=True)
+        out.put(y, position, e.right, style or "muted")
+        out.target(y, left, width, ("choice", i))
+        y += 1
     hints(out, left, width, panel.footer)
