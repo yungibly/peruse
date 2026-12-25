@@ -1,0 +1,197 @@
+"""Reflow properties. These tests compare source coordinates, not just a picture."""
+
+from __future__ import annotations
+
+import random
+import threading
+
+import pytest
+from PIL import Image
+
+from peruse.find import find
+from peruse.layout import Layout, cells, cut, geometry, wrap
+from peruse.model import Block, Book, BookError, Metadata, Position, Section
+from peruse.pictures import Picture, Viewer
+from peruse.screen import Renderer, Screen
+
+
+def test_unicode_wrap_preserves_clusters_and_source_indices():
+    rng = random.Random(983)
+    chars = ["字", "是", "）", "é", "e\u0301", "Ā", "☺️", "👨‍👩‍👧", "w", " ", "…", "ㅇ", "क"]
+    for _ in range(500):
+        text = "".join(rng.choice(chars) for _ in range(rng.randrange(1, 160)))
+        width = rng.randrange(5, 45)
+        lines = list(wrap(Block(text), 0, 0, width))
+        assert all(cells(line.text) <= width for line in lines)
+        assert "".join(line.text for line in lines).replace(" ", "") == text.replace(" ", "")
+        for row in lines:
+            assert text[row.pos.offset : row.end] == row.text
+            assert not row.text.startswith(("\u0301", "\u200d", "\ufe0f"))
+            assert not row.text.endswith("\u200d")
+    assert cut("a界b", 2) == "a"
+    assert cut("e\u0301x", 1) == "e\u0301"
+
+
+def test_whitespace_and_long_unbroken_words():
+    for text in ["a" * 1000, " " * 50 + "one     word  ", "\tα\n      b", "    abc\n\n  def"]:
+        for kind in ["pre", "p", "quote"]:
+            lines = list(wrap(Block(text, kind), 4, 5, 12))
+            assert all(cells(line.text + line.prefix) <= 12 for line in lines)
+            assert "".join(row.text for row in lines).replace(" ", "") == "".join(text.split())
+            if kind == "pre":
+                assert "".join(row.text for row in lines) == text.replace("\n", "").replace(
+                    "\t", " "
+                )
+
+
+def test_screen_diff_and_control_filter():
+    screen = Screen(25, 4, plain=True)
+    screen.put(0, 1, "\x1b]52;foo\x07\x9bα\u202e")
+    screen.put(2, 3, "wide 界", "link", action="click")
+    renderer = Renderer()
+    first = renderer.diff(screen)
+    assert (
+        "\033]" not in first
+        and "\x07" not in first
+        and "\x9b" not in first
+        and "\u202e" not in first
+    )
+    assert "38;5" not in first and "wide" in first
+    assert "wide" not in renderer.diff(screen)
+    assert screen.clicked(2, 9) == "click" and screen.clicked(2, 10) is None
+    screen.clear_row(2)
+    assert screen.clicked(2, 9) is None
+
+
+@pytest.mark.parametrize("compact", [True, False])
+@pytest.mark.parametrize("width,height", [(12, 5), (23, 10), (65, 22), (105, 37)])
+def test_no_skipped_or_duplicate_text_when_paging(width, height, compact):
+    sections = [
+        Section(
+            str(i),
+            [
+                Block(f"Heading {i}", "h2"),
+                Block("αβγ wind " * 45),
+                Block("one verse\ntwo verse", "verse"),
+                Block("Picture", "image", image="id"),
+                Block("longword" * 18),
+            ],
+        )
+        for i in range(6)
+    ]
+    layout = Layout(Book(Metadata("Book"), sections), width, compact)
+    target = [
+        row
+        for i, section in enumerate(sections)
+        for j, b in enumerate(section.blocks)
+        for row in wrap(b, i, j, width)
+    ]
+    pos = Position()
+    actual = []
+    while pos is not None:
+        leaf = layout.page(pos, height, thumbnails=height // 3)
+        actual.extend(row for row in leaf.rows if row)
+        assert leaf.after is None or leaf.after > pos
+        assert len(leaf.rows) <= height
+        pos = leaf.after
+    assert actual == target
+
+
+def test_search_has_source_offsets_and_can_stop():
+    text = "Come to Straße. STRASSE!\n漢字"
+    book = Book(Metadata("Test"), [Section("s", [Block(text)])])
+    stop = threading.Event()
+    hits = find(book, "strasse", False, stop)
+    assert [text[h.pos.offset : h.pos.offset + h.length] for h in hits] == ["Straße", "STRASSE"]
+    assert find(book, "漢.", True, stop)[0].length == 2
+    assert not find(book, "^", True, stop)
+    with pytest.raises(BookError, match="Invalid"):
+        find(book, "[", True, stop)
+    stop.set()
+    assert not find(book, "Come", False, stop)
+
+
+@pytest.mark.parametrize("method", ["kitty", "iterm", "ansi", "mono"])
+def test_image_protocol_and_cache(method, monkeypatch):
+    monkeypatch.setenv("PERUSE_GRAPHICS", method)
+    opened = []
+
+    def page(index, width):
+        opened.append(index)
+        return Image.new("RGBA", (320, 160), (18, 54, 76, 120))
+
+    book = Book(Metadata("Test"), [Section("s", [])], page=page)
+    viewer = Viewer(book)
+    screen = Screen(60, 16)
+    picture = Picture(0)
+    viewer.draw(screen, picture)
+    if method == "kitty":
+        assert "\033_Ga=T" in screen.graphic
+    elif method == "iterm":
+        assert "1337;File=" in screen.graphic
+    else:
+        assert any(screen.lines)
+        assert not screen.graphic
+    picture.adjust("+")
+    picture.adjust("right")
+    viewer.draw(screen, picture)
+    assert opened == [0]
+    assert picture.zoom > 1 and picture.x > 0.5
+    picture.adjust("0")
+    assert picture.zoom == 1
+
+
+def test_adaptive_columns():
+    assert len(geometry(99, 24, 68, True)[0]) == 1
+    xs, width, top, height = geometry(142, 32, 68, True)
+    assert len(xs) == 2 and xs[1] + width <= 142 and xs[0] + width < xs[1]
+    assert top + height <= 31
+
+
+def test_last_page_includes_final_line_for_every_height():
+    book = Book(Metadata("Test"), [Section("1", [Block("x" * n) for n in range(1, 51)])])
+    layout = Layout(book, 20)
+    for height in range(5, 60):
+        assert layout.page(layout.end(height), height).after is None
+
+
+def test_heading_and_single_orphan_move_together():
+    book = Book(
+        Metadata("Test"),
+        [Section("s", [Block("opening\ntext"), Block("Chapter", "h1"), Block("word " * 30)])],
+    )
+    layout = Layout(book, 20)
+    page = layout.page(Position(), 7)
+    assert page.after == Position(0, 1)
+
+
+def test_late_search_and_illustration_captions():
+    book = Book(
+        Metadata("Test"),
+        [Section("s", [Block("Prince " * 3100), Block("A square with width", "image")])],
+    )
+    hits = find(book, "prince", False, threading.Event())
+    assert len(hits) == 3100
+    assert hits.nearest(Position(0, 0, 3000 * 7)) == 3000
+    assert hits[-1].pos.offset == 3099 * 7
+    assert find(book, "square", False, threading.Event())[0].pos == Position(0, 1, 2)
+
+
+def test_small_character_art_scans_and_zoom(monkeypatch):
+    monkeypatch.setenv("PERUSE_GRAPHICS", "ansi")
+    widths = []
+
+    def page(index, width):
+        widths.append(width)
+        return Image.new("RGB", (1, 1), "red")
+
+    book = Book(Metadata("Test"), [Section("s", [])], page=page)
+    viewer = Viewer(book)
+    picture = Picture(0)
+    viewer.draw(Screen(100, 35), picture)
+    assert widths[0] <= 400
+    picture.x = picture.y = 1
+    picture.zoom = 8
+    viewer.draw(Screen(100, 35), picture)
+    assert widths[-1] > widths[0]
+    assert "255;0;0" in viewer.rows[0]

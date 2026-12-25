@@ -1,0 +1,487 @@
+"""Tools that temporarily take the place of the reading surface."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import shutil
+import subprocess
+import threading
+import webbrowser
+from collections.abc import Sequence
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .find import find
+from .layout import clean
+from .model import BookError, Position
+from .panels import Choice, Field, Panel
+from .pictures import Picture
+from .reading import Link
+
+
+class Results(Sequence[Choice]):
+    def __init__(self, hits, reader):
+        self.hits, self.reader = hits, reader
+
+    def __len__(self):
+        return len(self.hits)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        hit = self.hits[index]
+        right = (
+            f"p. {hit.pos.section + 1}"
+            if self.reader.book.page
+            else f"{round(100 * self.reader.progress.fraction(hit.pos))}%"
+        )
+        return Choice(hit.snippet, index, right=right)
+
+
+class ReadTools:
+    def __init__(self, app):
+        self.app, self.db = app, app.db
+        self.stop = threading.Event()
+        self.pattern = False
+        self.pending = False
+
+    @property
+    def r(self):
+        return self.app.reader
+
+    def info(self, item=None):
+        item = item or self.r.item
+        meta = item.meta
+        here = self.r and self.r.item.id == item.id
+        seconds = item.seconds + (self.r.elapsed if here else 0)
+        elapsed = f"{int(seconds // 3600)}h {int(seconds // 60) % 60}m"
+        total = len(self.db.annotations(item.id))
+        data = [
+            meta.author,
+            f"{meta.series} {meta.number}".strip(),
+            "   ·   ".join(filter(None, [meta.publisher, meta.date, meta.language])),
+            meta.description[:4000],
+            "   ·   ".join(self.db.shelves(item.id)),
+            f"{elapsed} read   ·   {total} {'mark' if total == 1 else 'marks'}",
+        ]
+        if here:
+            data.append(f"{self.r.chapter}   ·   {self.r.estimate()}")
+        data.append(str(item.path))
+        self.app.message(meta.title, "\n\n".join(filter(None, data)))
+
+    def contents(self):
+        r = self.r
+
+        def select(pos):
+            if pos is not None:
+                r.move_to(pos, True)
+                self.app.panel = None
+
+        options = [
+            Choice(
+                e.title,
+                e.pos,
+                right=str(e.pos.section + 1)
+                if r.book.page
+                else f"{int(r.progress.fraction(e.pos) * 100)}%",
+                level=e.depth,
+            )
+            for e in r.toc
+        ]
+        self.app.present(Panel("Contents", "toc", select, options, index=r.chapter_at(r.pos)))
+
+    def chapter(self, direction):
+        r = self.r
+        idx = r.chapter_at(r.pos) + direction
+        if direction > 0 and r.pos < r.entries[0]:
+            idx = 0
+        if idx < 0:
+            r.move_to(Position(), True)
+        elif idx >= len(r.toc):
+            self.app.say("Last chapter")
+        else:
+            r.move_to(r.toc[idx].pos, True)
+
+    def go(self):
+        r = self.r
+        noun = "Page" if r.book.page else "Chapter"
+
+        def seek(value):
+            value = value.strip()
+            try:
+                if value.endswith("%"):
+                    ratio = float(value[:-1]) / 100
+                    if not 0 <= ratio <= 1:
+                        raise ValueError
+                    if ratio == 1:
+                        r.end()
+                        return
+                    pos = r.progress.position(ratio)
+                else:
+                    n = int(value)
+                    if n < 1 or n > (len(r.book.sections) if r.book.page else len(r.toc)):
+                        raise ValueError
+                    pos = Position(n - 1) if r.book.page else r.toc[n - 1].pos
+                r.move_to(pos, True)
+            except ValueError:
+                self.app.say(f"Use a valid {noun.lower()} number or percentage")
+
+        count = len(r.book.sections) if r.book.page else len(r.toc)
+        self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
+
+    def search(self):
+        p = Panel(
+            "Find in book",
+            "search",
+            self.found,
+            filtered=False,
+            field=Field(),
+            message="Type to search across all chapters.",
+            placeholder="Search",
+            footer=[("Enter", "go"), ("↑ ↓", "select"), ("Ctrl+R", "regex"), ("Esc", "back")],
+        )
+        self.app.present(p)
+        self.search_changed()
+
+    def search_changed(self):
+        p, r = self.app.panel, self.r
+        self.stop.set()
+        self.stop = stop = threading.Event()
+        query = p.field.value.strip()
+        p.entries, p.index, p.selected = [], 0, 0
+        p.title = "Find by expression" if self.pattern else "Find in book"
+        p.message = "Searching…" if query else "Type to search across all chapters."
+        self.pending = bool(query)
+        if not query:
+            return
+
+        async def run():
+            await asyncio.sleep(0.09)
+            if stop.is_set() or self.app.panel is not p:
+                return
+            loop = asyncio.get_running_loop()
+
+            def update(count, hits):
+                if not stop.is_set() and self.app.panel is p:
+                    p.message = (
+                        f"Searching…   {count} / {len(r.book.sections)}   ·   {hits} matches"
+                    )
+                    self.app.changed.set()
+
+            try:
+                results = await asyncio.to_thread(
+                    find,
+                    r.book,
+                    query,
+                    self.pattern,
+                    stop,
+                    lambda count, hits: loop.call_soon_threadsafe(update, count, hits),
+                )
+            except BookError as e:
+                if not stop.is_set():
+                    p.message, self.pending = str(e), False
+                return
+            if stop.is_set() or self.app.panel is not p:
+                return
+            self.pending = False
+            p.entries = Results(results, r)
+            p.message = "No matches"
+            p.index = results.nearest(r.pos)
+            r.results, r.query, r.result = results, query, -1
+            if p.selected:
+                self.found(p.current())
+
+        self.app.run_task(run())
+
+    def found(self, i):
+        if self.pending and self.app.panel and self.app.panel.tag == "search":
+            self.app.panel.selected = 1
+            return
+        if i is None:
+            return
+        r = self.r
+        r.result = i % len(r.results)
+        hit = r.results[r.result]
+        start = r.layout.move(hit.pos, -min(3, r.height // 4))
+        # Context may be a previous scanned page or an illustration that
+        # takes the entire remaining column. Keep the match visible.
+        if r.book.page and start.section != hit.pos.section:
+            start = Position(hit.pos.section)
+        preview = r.layout.page(start, r.height, getattr(r, "thumbnail_height", 0))
+        if preview.after is not None and preview.after <= hit.pos:
+            start = hit.pos
+        r.move_to(start, True, text=True)
+        r.match = hit.pos, hit.length
+        self.app.panel = None
+        self.app.say(f"{r.result + 1} of {len(r.results)}   n next   N previous")
+
+    def next_hit(self, direction):
+        if self.r.results:
+            self.found(self.r.result + direction)
+        else:
+            self.search()
+
+    def follow(self, link: Link):
+        r = self.r
+        if self.app.panel and self.app.panel.tag == "links":
+            self.app.dismiss()
+        if not link:
+            return
+        if link.image:
+            r.picture = Picture(r.pos.section, link.href)
+        elif note := r.book.notes.get(link.href):
+            self.app.present(
+                Panel(
+                    "Footnote",
+                    "footnote",
+                    body=note,
+                    placeholder=link.href,
+                    footer=[("Esc", "back"), ("↑ ↓", "scroll")],
+                )
+            )
+        elif link.href in r.book.targets:
+            r.move_to(r.book.targets[link.href], True, text=True)
+        elif urlsplit(link.href).scheme.lower() in {"http", "https"}:
+
+            def launch():
+                async def go():
+                    ok = await asyncio.to_thread(webbrowser.open, link.href)
+                    if not ok:
+                        self.app.say("No web browser available")
+
+                self.app.run_task(go())
+
+            self.app.confirm("Open in your browser?\n\n" + link.href, launch, "Open link")
+        else:
+            self.app.message("Link", link.href)
+
+    def links(self, images=False):
+        links = [link for link in self.r.links if not images or link.image]
+        if len(links) == 1:
+            self.follow(links[0])
+        elif links:
+            self.app.present(
+                Panel(
+                    "Illustrations" if images else "Links on this page",
+                    "links",
+                    self.follow,
+                    [
+                        Choice(
+                            link.label,
+                            link,
+                            right="Image"
+                            if link.image
+                            else "Footnote"
+                            if link.href in self.r.book.notes
+                            else "Link",
+                        )
+                        for link in links
+                    ],
+                )
+            )
+        else:
+            self.app.say(
+                "No illustrations on this page"
+                if images
+                else "No links or illustrations on this page"
+            )
+
+    def picture(self):
+        if self.r.picture:
+            self.r.picture = None
+        elif self.r.book.page:
+            self.r.explicit_page = True
+            self.r.picture = Picture(self.r.pos.section)
+        else:
+            self.links(images=True)
+
+    def _reload_marks(self):
+        if self.r:
+            self.r.set_marks(self.db.annotations(self.r.item.id))
+
+    def annotate(self, kind):
+        r = self.r
+        pos, text = r.quote()
+        if r.match and r.select is None:
+            hit, length = r.match
+            # A long phrase may span several display rows.
+            block = r.layout.block(hit)
+            if (
+                hit.section != pos.section
+                or hit.block != pos.block
+                or not pos.offset <= hit.offset
+                or pos.offset + len(text) < hit.offset + length
+            ):
+                pos, text = hit, clean(block.text[hit.offset : hit.offset + length])
+        if kind == "bookmark":
+            pos = r.match[0] if r.match else r.pos
+            existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
+            if existing:
+                self.db.delete_annotation(existing.id)
+                self._reload_marks()
+                self.app.say("Bookmark removed")
+                return
+
+        def save(note=""):
+            if kind == "note" and not note.strip():
+                return
+            self.db.annotate(r.item.id, kind, pos, text, note, r.toc[r.chapter_at(pos)].title)
+            self._reload_marks()
+            r.anchor = r.select = None
+            self.app.say(f"{kind.capitalize()} saved   B to view")
+
+        if kind == "note":
+            self.app.prompt("Add note", save, placeholder="Write a note", body=text)
+        else:
+            save()
+
+    def marks(self, all_books=False, index=0, replace=False):
+        book_id = None if all_books else self.r.item.id
+        marks = self.db.annotations(book_id)
+        books = {item.id: item for item in self.db.items()} if all_books else {book_id: self.r.item}
+
+        def choose(a):
+            if not a:
+                return
+            if self.r and self.r.item.id == a.book_id:
+                self.r.move_to(a.pos, True)
+                self.app.panel = None
+            else:
+                self.app.open(books[a.book_id].path, a.pos)
+
+        entries = [
+            Choice(
+                a.note or a.text or a.chapter,
+                a,
+                books[a.book_id].meta.title if all_books else a.chapter,
+                a.kind.capitalize(),
+                f"{a.chapter} {a.text}",
+            )
+            for a in marks
+            if a.book_id in books
+        ]
+        panel = Panel(
+            "All marks" if all_books else "Bookmarks & notes",
+            "marks",
+            choose,
+            entries,
+            index=index,
+            message="No marks yet. Press b to bookmark or v to select a passage.",
+            footer=[
+                ("Enter", "go"),
+                ("i", "view"),
+                ("e", "edit"),
+                ("D", "delete"),
+                ("x", "export"),
+                ("/", "find"),
+                ("Esc", "back"),
+            ],
+        )
+
+        def update():
+            self._reload_marks()
+            self.marks(all_books, panel.index, True)
+
+        def edit():
+            if a := panel.current():
+
+                def save(note):
+                    self.db.edit_annotation(a.id, note)
+                    update()
+
+                self.app.prompt("Edit note", save, a.note, body=a.text)
+
+        def remove():
+            if a := panel.current():
+
+                def delete():
+                    self.db.delete_annotation(a.id)
+                    update()
+
+                self.app.confirm("Delete this mark and its note?", delete, "Delete mark")
+
+        def show():
+            if a := panel.current():
+                self.app.message(a.chapter, "\n\n".join(filter(None, [a.text, a.note])))
+
+        def export():
+            def write(value):
+                path = Path(value).expanduser()
+                with path.open("x", encoding="utf-8") as f:
+                    f.write(self.db.export(book_id))
+                self.app.say("Saved " + str(path))
+
+            self.app.prompt("Export Markdown to a new file", write, "reading-notes.md")
+
+        panel.actions = {"e": edit, "D": remove, "x": export, "i": show}
+        self.app.present(panel, replace=replace)
+
+    def lookup(self, initial=""):
+        def query(text):
+            if not text.strip():
+                return
+            if not shutil.which("sdcv"):
+                self.app.message(
+                    "Dictionary", "Install sdcv and a StarDict dictionary for offline lookup."
+                )
+                return
+
+            def lookup():
+                result = subprocess.run(
+                    ["sdcv", "-n", "--", text],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                return result.stdout.decode("utf8", "replace").strip() or "No definition found."
+
+            self.background(text, lookup)
+
+        if initial.strip() and len(initial.split()) == 1:
+            query(initial)
+        else:
+            self.app.prompt(
+                "Dictionary", query, initial, placeholder="Look up a word", verb="look up"
+            )
+
+    def background(self, title, work):
+        self.app.message(title, "Working…")
+        p = self.app.panel
+
+        async def run():
+            try:
+                p.body = await asyncio.to_thread(work)
+            except (OSError, subprocess.SubprocessError, BookError) as exc:
+                p.body = str(exc)
+
+        self.app.run_task(run())
+
+    def recognize(self):
+        if not shutil.which("tesseract"):
+            self.app.message("Scan to text", "Install Tesseract OCR to recognize scanned pages.")
+            return
+        r = self.r
+        picture = r.picture or Picture(r.pos.section)
+        if not picture.key and not r.book.page:
+            self.app.say("Open a picture or a scanned page first")
+            return
+
+        def recognize():
+            image = r.book.image(picture.key) if picture.key else r.book.page(picture.index, 1800)
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout"],
+                input=buf.getvalue(),
+                capture_output=True,
+                check=False,
+                timeout=45,
+            )
+            if result.returncode:
+                raise BookError("Tesseract could not read this page. Check its language data.")
+            output = result.stdout.decode("utf8", "replace")
+            return "\n\n".join(clean(b) for b in output.split("\n\n")).strip() or "No text found."
+
+        self.background("Recognized text", recognize)
