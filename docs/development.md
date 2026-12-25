@@ -49,7 +49,7 @@ Peruse is licensed under the [GNU AGPL, version 3](../LICENSE). Every [release](
 Use a clean checkout of the release tag, Python 3.12, a C compiler, uv and the commands below. The [native workflow](../.github/workflows/release.yml) records the host and target matrix. Build on the target operating system and architecture. On Windows, use the Visual Studio C++ build tools. On macOS, use the Xcode command line tools.
 
 ```sh
-uv sync --locked --no-dev --group native --extra comics --no-editable --python 3.12
+uv sync --locked --no-dev --group native --extra comics --no-editable --reinstall-package peruse-reader --python 3.12
 uv run --no-sync python packaging/compile.py
 uv run --no-sync python packaging/smoke.py build/native/launcher.dist/peruse
 uv run --no-sync python packaging/archive.py Linux-x86_64
