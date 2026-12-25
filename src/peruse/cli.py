@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import shutil
 import sqlite3
 import sys
+import textwrap
 from pathlib import Path
 
 from . import __version__, formats
@@ -62,8 +64,28 @@ def formats_list():
         "libarchive + comics extra": {".cbr", ".cb7"} & doc_images.COMICS,
     }
     builtin = formats.EXTENSIONS.difference(*optional.values())
+    helpers = {
+        "DjVuLibre": "ddjvu",
+        "Calibre": "ebook-convert",
+        "Pandoc": "pandoc",
+        "antiword": "antiword",
+    }
     for name, exts in {"Included": builtin, **optional}.items():
-        print(f"{name}\n  {' '.join(sorted(exts))}")
+        state = ""
+        if name in helpers:
+            state = " · found" if shutil.which(helpers[name]) else " · not installed"
+        elif name.startswith("libarchive"):
+            try:
+                from libarchive import file_reader
+            except (ImportError, OSError, TypeError, AttributeError):
+                state = " · not installed"
+            else:
+                if file_reader:
+                    state = " · found"
+        extensions = textwrap.fill(
+            " ".join(sorted(exts)), width=76, initial_indent="  ", subsequent_indent="  "
+        )
+        print(f"{name}{state}\n{extensions}")
     print("DRM-free files only. Some Kindle variants need Calibre.")
 
 
@@ -82,8 +104,26 @@ def dump(path):
             book.close()
 
 
+def expand_path(value):
+    try:
+        return Path(value).expanduser()
+    except RuntimeError:
+        # It can still be a literal filename or a query such as '~author'.
+        return Path(value)
+
+
+def resume(db, demo):
+    item = db.recent()
+    if item and item.path == demo.resolve():
+        # The bundled story should never obscure a newly imported collection.
+        others = [i for i in db.items() if i.id != item.id and not i.missing]
+        if others:
+            item = next((i for i in others if i.opened and i.status == "reading"), None)
+    return item.path if item and item.status != "finished" else None
+
+
 def run(args, p):
-    paths = [Path(v).expanduser() for v in args.books]
+    paths = [expand_path(v) for v in args.books]
     query = " ".join(args.books)
     if args.width is not None and not 30 <= args.width <= 120:
         p.error("Choose a width between 30 and 120.")
@@ -154,15 +194,15 @@ def run(args, p):
             else:
                 start["paths"] = paths
         elif paths:
-            if any(os.sep in v or formats.supported(Path(v)) for v in args.books):
-                p.error("Cannot find " + clean(next(str(v) for v in paths if not v.exists())))
             matches = db.items(query)
+            if not matches and any(os.sep in v or formats.supported(Path(v)) for v in args.books):
+                p.error("Cannot find " + clean(next(str(v) for v in paths if not v.exists())))
             if len(matches) == 1 and not args.library and not matches[0].missing:
                 start["path"] = matches[0].path
             else:
                 start["query"] = query
-        elif not args.library and (item := db.recent()) and item.status != "finished":
-            start["path"] = item.path
+        elif not args.library and (path := resume(db, DEMO)):
+            start["path"] = path
         asyncio.run(Terminal(app).run(**start))
     return 0
 

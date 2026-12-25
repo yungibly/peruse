@@ -10,14 +10,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 from . import formats
-from .commands import DISPLAY, commands
+from .commands import DISPLAY, Command, commands
 from .library import Library
 from .model import BookError, Position
-from .panels import Choice, Field, Panel, footnote
+from .panels import Choice, Field, Panel, reading_panel
 from .reading import Preferences, Reading
 from .readtools import ReadTools
 from .screen import THEMES, Screen
-from .shelf import Shelf
+from .shelf import Shelf, as_choice
 
 ERRORS = (OSError, BookError, ValueError, sqlite3.Error)
 
@@ -108,11 +108,22 @@ class App:
             self.retire()
             self.reader = reader
             self.panel = None
+            fresh = not reader.item.opened
             self.db.mark_opened(reader.item.id)
             reader.item = self.db.get(reader.item.id)
+            if reader.pos != reader.item.pos:
+                reader.dirty = True
             if self.prefs.footer and not self.db.setting("introduced", False):
-                self.say("Space next   Tab library   ? controls   q quit", 5)
+                intro = "Home front matter" if fresh and reader.book.start else "Tab library"
+                self.say(f"Space next   {intro}   ? controls   q quit", 5)
                 self.db.set_setting("introduced", True)
+            elif (
+                self.prefs.footer
+                and fresh
+                and reader.book.start
+                and reader.pos == reader.book.start
+            ):
+                self.say("Home front matter   J start of text   t contents", 4)
 
         self.run_task(run())
 
@@ -272,6 +283,8 @@ class App:
 
         def option(key, label):
             value = getattr(p, key, "")
+            if key == "minutes" and p.minutes:
+                value = "Chapter" if p.chapter_time else "Book"
             if isinstance(value, bool):
                 value = "On" if value else "Off"
             return Choice(label, key, right=str(value))
@@ -279,14 +292,19 @@ class App:
         def change(key, step=1):
             if not key:
                 return
-            if key == "reset":
+            if key == "minutes":
+                current = 1 + int(p.chapter_time) if p.minutes else 0
+                mode = (current + step) % 3
+                self.preference("minutes", mode != 0, False)
+                self.preference("chapter_time", mode == 2, False)
+            elif key == "reset":
                 for k, v in asdict(Preferences()).items():
                     self.preference(k, v, False)
             else:
                 value = getattr(p, key)
-                if key == "theme":
-                    themes = list(THEMES)
-                    value = themes[(themes.index(p.theme) + step) % len(themes)]
+                if key in {"theme", "illustrations"}:
+                    values = list(THEMES) if key == "theme" else ["Auto", "On", "Off"]
+                    value = values[(values.index(value) + step) % len(values)]
                 elif key == "width":
                     value = min(120, max(30, p.width + step * 2))
                 elif key == "pace":
@@ -302,7 +320,7 @@ class App:
             change,
             [option(*entry) for entry in choices],
             index=index,
-            footer=[("← →", "change"), ("Esc", "done")],
+            footer=[("← →", "change"), ("↑ ↓", "select"), ("Esc", "done")],
         )
         panel.actions = {
             "left": lambda: change(panel.current(), -1),
@@ -312,7 +330,24 @@ class App:
 
     def help(self, context):
         entries = commands(context)
-        if context == "picture":
+        r = self.reader
+        if context == "reader":
+            if not r.book.start:
+                entries = [c for c in entries if c.key != "J"]
+            if not r.book.page and not r.book.image:
+                entries = [c for c in entries if c.key not in {"O", "p"}]
+        elif context == "picture":
+            image = r.picture
+            if image.key:
+                entries = [c for c in entries if c.key not in {" ", "backspace"}]
+            if not image.key and (not r.explicit_page or r.layout.scan(r.pos)):
+                entries = [c for c in entries if c.key != "p"]
+            if not image.fits_width and image.zoom == 1:
+                entries = [c for c in entries if c.key != "left"]
+            if image.fits_width or image.zoom != 1:
+                entries = [
+                    c if c.key != "left" else Command("down", "Pan down", ("j",)) for c in entries
+                ]
             entries += [
                 c
                 for c in commands("reader")
@@ -329,7 +364,15 @@ class App:
                 "Commands",
                 "commands",
                 select,
-                [Choice(c.label, c.key, right=c.display) for c in entries],
+                [
+                    Choice(
+                        c.label,
+                        c.key,
+                        right=c.display,
+                        keywords=c.keywords + " " + " ".join(c.aliases),
+                    )
+                    for c in entries
+                ],
                 field=Field(),
                 placeholder="Type to find an action",
                 footer=[("Enter", "run"), ("↑ ↓", "select"), ("Esc", "back")],
@@ -340,16 +383,18 @@ class App:
         out = Screen(w, h, self.prefs.theme, plain)
         if w < 20 or h < 6:
             out.centered(h // 2, "Enlarge terminal", "muted")
-        elif self.panel and self.panel.tag == "footnote":
-            self.reader.draw(out)
-            if not footnote(out, self.panel.body, self.prefs.width, self.panel.placeholder):
-                out = Screen(w, h, self.prefs.theme, plain)
-                self.panel.draw(out)
-        elif self.panel:
+        elif self.panel and (
+            not self.reader
+            or self.reader.picture
+            or self.panel.parent
+            or self.panel.tag not in {"settings", "footnote", "prompt", "selection"}
+        ):
             self.panel.draw(out)
         elif self.reader:
             try:
                 self.reader.draw(out)
+                if self.panel:
+                    reading_panel(out, self.panel, self.prefs.width)
             except ERRORS as exc:
                 self.reader.picture = None
                 self.message("Cannot display page", str(exc))
@@ -380,6 +425,9 @@ class App:
     def panel_key(self, key, paste):
         p = self.panel
         tag = p.tag
+        if key == "paste" and p.field is None and tag in {"shelf", "welcome", "files"}:
+            self.shelf.paste(paste)
+            return
         if tag == "loading":
             if key == "escape":
                 self.dismiss()
@@ -388,7 +436,7 @@ class App:
             return
         if p.field is not None:
             if key == "escape":
-                if tag in {"commands", "search", "prompt"}:
+                if tag in {"commands", "search", "prompt", "switch"}:
                     self.dismiss()
                 else:
                     p.field = None
@@ -408,23 +456,26 @@ class App:
             if key == "enter" and p.prompt:
                 p.choose(p.field.value)
                 return
+            before = p.field.value
             if p.field.type(key, paste):
+                if before == p.field.value:
+                    return
                 p.index = 0
                 if tag == "search":
                     self.tools.search_changed()
+                elif tag == "switch":
+                    self.switch_results()
                 elif tag == "shelf":
                     self.shelf.refresh()
                 return
         if key == "q" and tag in {"shelf", "welcome"}:
             self.running = False
-        elif (
-            key == "escape"
-            and tag == "shelf"
-            and (self.shelf.query or self.shelf.collection or self.shelf.filter != "all")
-        ):
-            self.shelf.filter = "all"
-            self.shelf.collection = None
-            self.shelf.show()
+        elif key == "," and tag == "settings":
+            self.dismiss()
+        elif key == "tab" and tag not in {"shelf", "welcome", "files"} and p.choose:
+            p.index = (p.index + 1) % (p.limit + 1)
+        elif key == "escape" and tag == "shelf" and self.shelf.filtered():
+            self.shelf.clear_filter()
         elif key in {"escape", "q"} or key == "tab" and tag == "shelf":
             self.dismiss()
         elif key in p.actions:
@@ -456,13 +507,20 @@ class App:
         elif key == "left":
             self.dismiss()
 
-    def click(self, action):
+    def click(self, action, right=False):
         if not action:
             return
         kind, value = action
         if kind == "choice" and self.panel:
             self.panel.index = value
-            self.key("enter")
+            if right and self.panel.tag in {"shelf", "files"}:
+                self.shelf.context()
+            elif not right:
+                self.key("enter")
+        elif right:
+            return
+        elif kind == "cursor" and self.panel and self.panel.field:
+            self.panel.field.cursor = value
         elif kind == "key":
             self.key(value)
         elif kind == "link":
@@ -475,6 +533,57 @@ class App:
             }
             self.key(mapping.get(value, value))
         self.changed.set()
+
+    def switcher(self):
+        def switch(item):
+            self.open(item.path)
+
+        panel = Panel(
+            "Switch books",
+            "switch",
+            switch,
+            field=Field(),
+            filtered=False,
+            placeholder="Title, author or path",
+            footer=[("Enter", "read"), ("↑ ↓", "select"), ("Esc", "back")],
+        )
+        self.present(panel)
+        self.switch_results()
+
+    def switch_results(self):
+        panel = self.panel
+        query = panel.field.value.strip()
+        # Keep the current book out of the way. Ctrl+P Enter returns to the
+        # previous book even if the library is sorted by author or series.
+        items = [
+            i for i in self.db.items(query[:512]) if not i.missing and i.id != self.reader.item.id
+        ]
+        panel.entries = [as_choice(i, "recent") for i in items]
+        panel.index = 0
+        panel.message = (
+            "No matches" if query else "No other books yet. Press Esc, then o to browse."
+        )
+        panel.subtitle = "Recent" if not query else f"{len(items)} found"
+
+    def selection_actions(self):
+        def choose(key):
+            self.dismiss()
+            self.key(key)
+
+        entries = [
+            Choice("Highlight", "enter", right="Enter"),
+            Choice("Add note", "a", right="a"),
+            Choice("Copy", "y", right="y"),
+            Choice("Look up", "d", right="d"),
+            Choice("Find in book", "/", right="/"),
+        ]
+        panel = Panel(
+            "Selection", "selection", choose, entries, footer=[("Enter", "choose"), ("Esc", "back")]
+        )
+        panel.actions = {
+            e.value: lambda k=e.value: choose(k) for e in entries if e.value != "enter"
+        }
+        self.present(panel)
 
     def reader_key(self, key):
         r, t = self.reader, self.tools
@@ -491,6 +600,11 @@ class App:
                 r.next_word(-1 if key in {"left", "h"} else 1)
             elif key == "d":
                 t.lookup(r.quote()[1])
+            elif key in {"?", "f1"}:
+                self.selection_actions()
+            elif key == "/":
+                t.pattern = False
+                t.search(r.quote()[1])
             elif key == " ":
                 r.anchor = r.select if r.anchor is None else None
                 r.first_word = r.word if r.anchor is not None else None
@@ -505,13 +619,26 @@ class App:
                 self.say("Sent selection to terminal clipboard")
             return
         if r.picture:
-            if key in {"escape", "p"}:
-                r.explicit_page = False
-                r.picture = None
+            fit = r.picture.zoom == 1 and not r.picture.fits_width
+            if key == "escape" and not fit:
+                r.picture.adjust("0")
                 return
-            if key in {"left", "right", "up", "down", "h", "j", "k", "l", "+", "=", "-", "0"}:
-                if key in {"left", "right", "h", "l"} and r.picture.zoom == 1 and not r.picture.key:
-                    self.turn(1 if key in {"right", "l"} else -1)
+            if key in {"escape", "p"}:
+                if r.picture.key or (r.explicit_page and not r.layout.scan(r.pos)):
+                    r.explicit_page = False
+                    r.picture = None
+                elif key == "p":
+                    t.recognize()
+                else:
+                    self.reader_key("tab")
+                return
+            if key in {"left", "right", "up", "down", "h", "j", "k", "l", "+", "=", "-", "0", "w"}:
+                horizontal = key in {"left", "right", "h", "l"}
+                vertical = key in {"up", "down", "j", "k"}
+                if not r.picture.key and (
+                    (fit and (horizontal or vertical)) or (r.picture.fits_width and horizontal)
+                ):
+                    self.turn(1 if key in {"right", "l", "down", "j"} else -1)
                 else:
                     r.picture.adjust(key)
                 return
@@ -533,6 +660,10 @@ class App:
                 self.shelf.scan(quiet=True)
         elif key == "o":
             self.shelf.browse()
+        elif key == ".":
+            self.shelf.browse(r.item.path.parent, focus=r.item.path)
+        elif key == "c-p":
+            self.switcher()
         elif key == "r":
             self.open(r.item.path, r.pos, reload=True)
         elif key in {" ", "left"}:
@@ -544,6 +675,8 @@ class App:
             )
         elif key == "home":
             r.move_to(Position(), True)
+        elif key == "J":
+            r.move_to(r.book.start or Position(), True)
         elif key == "G":
             r.end()
         elif key in {"H", "L"}:
@@ -586,6 +719,10 @@ class App:
         elif key in {"s", "m", "2"}:
             name = {"s": "footer", "m": "minutes", "2": "spread"}[key]
             self.preference(name, not getattr(self.prefs, name), key != "s")
+            if key == "2" and self.prefs.spread and r.columns == 1:
+                self.say("Two columns at 100 cells or wider")
+            elif key == "m" and self.prefs.minutes and not self.prefs.footer:
+                self.say(r.chapter_estimate() if self.prefs.chapter_time else r.estimate())
         elif key == "c":
             themes = list(THEMES)
             self.preference("theme", themes[(themes.index(self.prefs.theme) + 1) % len(themes)])

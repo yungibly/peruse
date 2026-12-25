@@ -15,14 +15,23 @@ from urllib.parse import urlsplit
 from .find import find
 from .layout import clean
 from .model import BookError, Position
-from .panels import Choice, Field, Panel
+from .panels import Choice, Excerpt, Field, Panel
 from .pictures import Picture
 from .reading import Link
 
 
+def location(r, pos):
+    if r.book.page:
+        return str(pos.section + 1)
+    if (r.book.start and pos < r.book.start) or (r.book.backmatter and pos >= r.book.backmatter):
+        return ""
+    return f"{round(100 * r.progress.fraction(pos))}%"
+
+
 class Results(Sequence[Choice]):
-    def __init__(self, hits, reader):
+    def __init__(self, hits, reader, query):
         self.hits, self.reader = hits, reader
+        self.query = query
 
     def __len__(self):
         return len(self.hits)
@@ -31,12 +40,10 @@ class Results(Sequence[Choice]):
         if isinstance(index, slice):
             return [self[i] for i in range(*index.indices(len(self)))]
         hit = self.hits[index]
-        right = (
-            f"p. {hit.pos.section + 1}"
-            if self.reader.book.page
-            else f"{round(100 * self.reader.progress.fraction(hit.pos))}%"
-        )
-        return Choice(hit.snippet, index, right=right)
+        right = location(self.reader, hit.pos)
+        if self.reader.book.page:
+            right = "p. " + right
+        return Choice(hit.snippet, index, right=right, hit=hit.highlight)
 
 
 class ReadTools:
@@ -82,14 +89,32 @@ class ReadTools:
             Choice(
                 e.title,
                 e.pos,
-                right=str(e.pos.section + 1)
-                if r.book.page
-                else f"{int(r.progress.fraction(e.pos) * 100)}%",
+                right=location(r, e.pos),
                 level=e.depth,
             )
             for e in r.toc
         ]
-        self.app.present(Panel("Contents", "toc", select, options, index=r.chapter_at(r.pos)))
+
+        def preview(pos):
+            blocks = r.book.sections[pos.section].blocks
+            paragraphs = []
+            for b in blocks[pos.block : pos.block + 10]:
+                if not b.kind.startswith("h") and b.kind not in {"image", "rule"}:
+                    paragraphs.append(b.text[:900].strip())
+                if sum(map(len, paragraphs)) > 500:
+                    break
+            return Excerpt(r.toc[r.chapter_at(pos)].title, "  ".join(paragraphs))
+
+        self.app.present(
+            Panel(
+                "Contents",
+                "toc",
+                select,
+                options,
+                index=r.chapter_at(r.pos),
+                preview=None if r.book.page else preview,
+            )
+        )
 
     def chapter(self, direction):
         r = self.r
@@ -106,6 +131,13 @@ class ReadTools:
     def go(self):
         r = self.r
         noun = "Page" if r.book.page else "Chapter"
+        chapters = [
+            e
+            for e in r.toc
+            if (not r.book.start or e.pos >= r.book.start)
+            and (not r.book.backmatter or e.pos < r.book.backmatter)
+        ] or r.toc
+        count = len(r.book.sections) if r.book.page else len(chapters)
 
         def seek(value):
             value = value.strip()
@@ -120,25 +152,39 @@ class ReadTools:
                     pos = r.progress.position(ratio)
                 else:
                     n = int(value)
-                    if n < 1 or n > (len(r.book.sections) if r.book.page else len(r.toc)):
+                    if n < 1 or n > count:
                         raise ValueError
-                    pos = Position(n - 1) if r.book.page else r.toc[n - 1].pos
+                    pos = Position(n - 1) if r.book.page else chapters[n - 1].pos
                 r.move_to(pos, True)
             except ValueError:
-                self.app.say(f"Use a valid {noun.lower()} number or percentage")
+                prompt()
+                self.app.say(f"Enter a valid {noun.lower()} (1–{count}) or 0–100%")
 
-        count = len(r.book.sections) if r.book.page else len(r.toc)
-        self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
+        def prompt():
+            self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
 
-    def search(self):
+        prompt()
+
+    def search(self, initial=""):
+        def preview(i):
+            r = self.r
+            hit = p.entries.hits[i]
+            pos = hit.pos
+            text = r.layout.block(pos).text
+            start, end = max(0, pos.offset - 220), pos.offset + hit.length
+            excerpt = text[start : min(end + 450, start + 1100)]
+            title = r.toc[r.chapter_at(pos)].title
+            return Excerpt(title, excerpt, (pos.offset - start, end - start))
+
         p = Panel(
             "Find in book",
             "search",
             self.found,
             filtered=False,
-            field=Field(),
+            field=Field(initial),
             message="Type to search across all chapters.",
             placeholder="Search",
+            preview=preview,
             footer=[("Enter", "go"), ("↑ ↓", "select"), ("Ctrl+R", "regex"), ("Esc", "back")],
         )
         self.app.present(p)
@@ -149,11 +195,18 @@ class ReadTools:
         self.stop.set()
         self.stop = stop = threading.Event()
         query = p.field.value.strip()
+        p.first = None
         p.entries, p.index, p.selected = [], 0, 0
         p.title = "Find by expression" if self.pattern else "Find in book"
+        p.footer[2] = ("Ctrl+R", "plain text" if self.pattern else "regex")
+        p.placeholder = "Regular expression" if self.pattern else "Search"
         p.message = "Searching…" if query else "Type to search across all chapters."
         self.pending = bool(query)
         if not query:
+            if r.results:
+                p.placeholder = f"New search or revisit “{r.query}”"
+                p.entries = Results(r.results, r, r.query)
+                p.index = max(0, r.result)
             return
 
         async def run():
@@ -185,10 +238,9 @@ class ReadTools:
             if stop.is_set() or self.app.panel is not p:
                 return
             self.pending = False
-            p.entries = Results(results, r)
+            p.entries = Results(results, r, query)
             p.message = "No matches"
             p.index = results.nearest(r.pos)
-            r.results, r.query, r.result = results, query, -1
             if p.selected:
                 self.found(p.current())
 
@@ -201,6 +253,10 @@ class ReadTools:
         if i is None:
             return
         r = self.r
+        if self.app.panel and self.app.panel.tag == "search":
+            shown = self.app.panel.entries
+            r.results, r.query = shown.hits, shown.query
+            self.stop.set()
         r.result = i % len(r.results)
         hit = r.results[r.result]
         start = r.layout.move(hit.pos, -min(3, r.height // 4))
@@ -367,6 +423,7 @@ class ReadTools:
             choose,
             entries,
             index=index,
+            preview=lambda a: Excerpt(a.chapter, "\n".join(filter(None, [a.text, a.note]))[:1600]),
             message="No marks yet. Press b to bookmark or v to select a passage.",
             footer=[
                 ("Enter", "go"),
