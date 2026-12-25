@@ -29,6 +29,7 @@ def test_plates_keep_reading_order_paths_and_first_positions():
                 Block("", "image", image="Diagrams/1.png"),
                 Block("Text beside an illustration"),
                 Block("Title", "image", image="Art/Front cover.png"),
+                Block("Smaller island", "image", image="Maps/1-small.png"),
             ],
         ),
     ]
@@ -37,6 +38,7 @@ def test_plates_keep_reading_order_paths_and_first_positions():
         Plate("Art/Front cover.png", Position(), "Cover"),
         Plate("Maps/1.png", Position(1), "A map of the island"),
         Plate("Diagrams/1.png", Position(1, 4), "Illustration 3"),
+        Plate("Maps/1-small.png", Position(1, 7), "Smaller island"),
     ]
     assert chapters[0].blocks[0] is cover and chapters[1].blocks[0].text == "Figure 1"
 
@@ -72,8 +74,10 @@ def test_epub_indexes_the_cover_once_and_keeps_its_full_resolution(tmp_path):
             archive.writestr(f"OPS/art/{name}.png", stream.getvalue())
     book = formats.open_book(path)
     try:
+        assert book.image_aliases == {"OPS/art/cover-th.png": "OPS/art/cover.png"}
         (plate,) = plates(book)
         assert plate.pos == Position() and plate.caption == "Cover"
+        assert plate.key == "OPS/art/cover-th.png"
         assert book.image(plate.key).size == (200, 300)
     finally:
         book.close()

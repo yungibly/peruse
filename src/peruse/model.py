@@ -83,3 +83,4 @@ class Book:
     start: Position | None = None  # first page of the text, after front matter
     backmatter: Position | None = None  # first block of an identified license
     fixed_layout: bool = False  # a physical page carries information beyond its text
+    image_aliases: dict[str, str] = field(default_factory=dict)  # thumbnail key to original

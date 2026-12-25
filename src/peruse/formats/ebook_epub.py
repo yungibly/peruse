@@ -407,6 +407,7 @@ def _load(archive: ZipFile, fallback: str) -> Book:
         return load(key)
 
     book.image = image
+    book.image_aliases = originals
     book.close = archive.close
     return book
 
