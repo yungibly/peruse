@@ -75,3 +75,32 @@ jobs:
       - run: python -m pytest -q tests/test_documents*.py tests/test_reader.py
         env:
           QT_QPA_PLATFORM: offscreen
+  tuipeek:
+    name: Terminal walkthrough
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      TUIPEEK_REV: ffa7b69dc1a8ef015a662c48c7d2ea712b09e7be
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install .
+      - name: Cache tuipeek binary
+        id: peek
+        uses: actions/cache@v5
+        with:
+          path: ~/.local/bin/tuipeek
+          key: tuipeek-${{ runner.os }}-${{ runner.arch }}-${{ env.TUIPEEK_REV }}
+      - name: Build tuipeek with Ghostty image support
+        if: steps.peek.outputs.cache-hit != 'true'
+        run: cargo install --locked --git https://github.com/yungibly/tuipeek --rev "$TUIPEEK_REV" --root "$HOME/.local" tuipeek
+      - name: Exercise keyboard, mouse, colors, resize and PDF pages
+        run: PATH="$HOME/.local/bin:$PATH" python docs/capture.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: terminal-screens
+          path: build/captures/*.png
+          if-no-files-found: warn
