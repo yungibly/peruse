@@ -125,7 +125,9 @@ async def test_library_controls_completion_and_series(app, tmp_path):
     assert app.reader is None
 
 
-async def test_graphics_and_scanned_pages(app, tmp_path):
+@pytest.mark.parametrize("protocol", ["ansi", "kitty", "iterm"])
+async def test_graphics_and_scanned_pages(app, tmp_path, monkeypatch, protocol):
+    monkeypatch.setenv("PERUSE_GRAPHICS", protocol)
     path = tmp_path / "mix.pdf"
     with pymupdf.open() as doc:
         doc.new_page().draw_rect((60, 60, 220, 200), fill=(0, 0.1, 0.5))
@@ -136,7 +138,11 @@ async def test_graphics_and_scanned_pages(app, tmp_path):
     await settle(app)
     r = app.reader
     assert r.picture and r.pos.section == 0
-    assert "Reading in the clear" in keys(app, " ")
+    text = keys(app, " ")
+    if protocol != "ansi":
+        assert r.picture and r.pos.section == 1
+        text = keys(app, "p")
+    assert "Reading in the clear" in text
     assert not r.picture
     keys(app, " ")
     assert r.picture and r.pos.section == 2
@@ -149,7 +155,9 @@ async def test_graphics_and_scanned_pages(app, tmp_path):
     assert "Reading in the clear" in app.draw(84, 24).text() and r.match
 
 
-async def test_image_preview_and_footnote_mouse(app, tmp_path):
+@pytest.mark.parametrize("protocol", ["ansi", "kitty", "iterm"])
+async def test_image_preview_and_footnote_mouse(app, tmp_path, monkeypatch, protocol):
+    monkeypatch.setenv("PERUSE_GRAPHICS", protocol)
     app.prefs.illustrations = "On"
     Image.new("RGB", (40, 60), "red").save(tmp_path / "test.png")
     path = tmp_path / "book.md"
@@ -157,7 +165,11 @@ async def test_image_preview_and_footnote_mouse(app, tmp_path):
     app.start(path)
     await settle(app)
     out = app.draw(84, 24)
-    assert "Plate one" in out.text() and any(p.raw for row in out.lines for p in row)
+    assert "Plate one" in out.text()
+    if protocol == "ansi":
+        assert any(p.raw for row in out.lines for p in row)
+    else:
+        assert [g.method for g in out.graphics.values()] == [protocol]
     action = next(t for t in out.targets if t.action[0] == "link")
     app.click(out.clicked(action.y, action.x))
     assert app.reader.picture
@@ -327,7 +339,9 @@ async def test_search_preview_keeps_hit_above_images_and_bar(app, tmp_path):
     assert app.reader.match
 
 
-async def test_search_returns_to_original_pdf_zoom(app, tmp_path):
+@pytest.mark.parametrize("protocol", ["ansi", "kitty", "iterm"])
+async def test_search_returns_to_original_pdf_zoom(app, tmp_path, monkeypatch, protocol):
+    monkeypatch.setenv("PERUSE_GRAPHICS", protocol)
     path = tmp_path / "paper.pdf"
     with pymupdf.open() as doc:
         for line in ("First stop", "Last station"):
@@ -335,7 +349,9 @@ async def test_search_returns_to_original_pdf_zoom(app, tmp_path):
         doc.save(path)
     app.start(path)
     await settle(app)
-    keys(app, "p", "w", "/", *"Last")
+    if protocol == "ansi":
+        keys(app, "p")
+    keys(app, "w", "/", *"Last")
     await settle(app)
     assert "Tab page" not in app.draw(80, 24).text()
     keys(app, "enter")
