@@ -7,7 +7,7 @@ import io
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import product
-from math import ceil, sqrt
+from math import ceil, floor, sqrt
 
 from PIL import Image, ImageOps
 
@@ -193,6 +193,13 @@ class _Axis:
             return position
         return _unit((round(position * self.overflow) - delta * self.cell) / self.overflow)
 
+    def visible_cells(self, start: float, end: float, position: float) -> tuple[int, int]:
+        padding = (self.span * self.cell - self.visible) // 2
+        offset = padding - round(position * self.overflow)
+        first = floor((self.size * start + offset) / self.cell)
+        after = ceil((self.size * end + offset) / self.cell)
+        return max(0, first), min(self.span, after)
+
     def anchored(self, position: float, pointer: int, ratio: float) -> float:
         """Keep the same page point under the cursor as magnification changes."""
         extent = round(self.size * ratio) - self.cells * self.cell
@@ -307,19 +314,31 @@ class Viewer:
                 pairs.append(("↑ ↓", "pan"))
             if self.can_pan_x:
                 pairs.append(("← →", "pan"))
-            elif picture.fits_width and pages:
-                pairs.append(("← →", "turn"))
+            elif self.can_pan_y:
+                pairs.append(("Space", "next"))
         else:
             if self.can_fit_width:
                 pairs.append(("w", "fit width"))
-            pairs.append(("+", "zoom"))
-            if picture.key:
-                pairs.append(("Esc", "back"))
-            elif explicit:
+            if not self.can_fit_width or picture.key:
+                pairs.append(("+", "zoom"))
+            if explicit:
                 pairs.append(("p", "text"))
             elif pages:
                 pairs.append(("← →", "turn"))
+            if pages:
+                pairs.append(("P", "pages"))
+        pairs.append(("Esc", "back") if picture.key else ("?", "keys"))
         return pairs
+
+    def link_target(self, out, picture, bounds, action):
+        x0, y0, x1, y1 = bounds
+        left, right = self.horizontal.visible_cells(x0, x1, picture.x)
+        top, bottom = self.vertical.visible_cells(y0, y1, picture.y)
+        if left >= right or top >= bottom:
+            return False
+        for row in range(top, bottom):
+            out.target(self.y + row, self.x + left, right - left, action)
+        return True
 
     def drag(self, picture: Picture, dx: int, dy: int):
         """Move the paper by the pointer's signed displacement in cells."""

@@ -92,15 +92,18 @@ def commands(context: str) -> list[Command]:
         ]
     if context == "picture":
         return [
-            Command(" ", "Next page"),
-            Command("backspace", "Previous page"),
+            Command(" ", "Next screen or page"),
+            Command("backspace", "Previous screen or page"),
             Command("+", "Zoom in"),
             Command("-", "Zoom out"),
             Command("0", "Fit page"),
             Command("w", "Fit to width"),
-            Command("left", "Pan while zoomed"),
-            Command("p", "Return to text"),
-            Command("O", "Recognize text with Tesseract"),
+            Command("D", "Toggle night view", keywords="dark invert paper colors"),
+            Command("pagedown", "Next whole page"),
+            Command("pageup", "Previous whole page"),
+            Command("down", "Pan or turn page", ("j",), "arrows drag scroll"),
+            Command("p", "Return to text", keywords="reflow close"),
+            Command("O", "Recognize text with Tesseract", keywords="ocr"),
         ]
     return [
         Command("tab", "Library", ("escape",)),
@@ -136,6 +139,7 @@ def commands(context: str) -> list[Command]:
         Command("U", "Jump forward"),
         Command("enter", "Follow link, footnote or illustration", ("f",)),
         Command("p", "Original page or illustration", keywords="picture image zoom pdf"),
+        Command("P", "Browse pages", keywords="grid thumbnails overview contact sheet pdf"),
         Command("O", "Recognize scanned text", keywords="ocr tesseract"),
         Command(
             "v", "Select a passage to highlight, copy or annotate", keywords="clipboard quotation"

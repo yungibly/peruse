@@ -327,6 +327,7 @@ class ReadTools:
             return
         if link.image:
             r.picture = Picture(r.pos.section, link.href)
+            r.automatic = False
         elif note := r.book.notes.get(link.href):
             reference = None
             if pos := link.source:
@@ -349,7 +350,7 @@ class ReadTools:
                 )
             )
         elif link.href in r.book.targets:
-            r.move_to(r.book.targets[link.href], True, text=True)
+            r.move_to(r.book.targets[link.href], True, text=not r.picture)
         elif urlsplit(link.href).scheme.lower() in {"http", "https"}:
 
             def launch():
@@ -397,10 +398,11 @@ class ReadTools:
 
     def picture(self):
         if self.r.picture:
-            self.r.picture = None
+            self.r.hide_picture()
         elif self.r.book.page:
-            self.r.explicit_page = True
-            self.r.picture = Picture(self.r.pos.section)
+            self.r.show_page(manual=True)
+        elif not any(link.image for link in self.r.links) and self.r.plates:
+            self.app.reader_key("P")
         else:
             self.links(images=True)
 

@@ -13,6 +13,7 @@ from prompt_toolkit.input import create_input
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.output import create_output
 
+from .graphics import Graphics
 from .screen import Renderer, color_depth
 
 KEYS = {
@@ -54,14 +55,17 @@ class Terminal:
         self.inp = create_input()
         self.screen = None
         self.renderer = Renderer()
+        self.graphics = Graphics()
+        self.remeasure = True
         self.plain = color_depth() == 0
         self.mouse = False
         self.drag = None
         self.timer = None
+        self.retry = None
         self.keys = asyncio.Queue()
 
     def ready(self):
-        for key in self.inp.read_keys():
+        for key in self.graphics.keys(self.inp.read_keys()):
             self.keys.put_nowait(key)
         if self.inp.closed:
             self.app.running = False
@@ -71,13 +75,18 @@ class Terminal:
         self.app.changed.set()
 
     def flush(self):
-        for key in self.inp.flush_keys():
+        for key in self.graphics.keys(self.inp.flush_keys(), flush=True):
             self.keys.put_nowait(key)
             self.app.changed.set()
 
     def pointer(self, button, y, x):
         app, screen = self.app, self.screen
         r = app.reader
+        if button in {80, 81} and not app.panel and r and r.picture:
+            r.viewer.zoom_at(r.picture, "+" if button == 80 else "-", x, y)
+            app.notify = ""
+            r.dirty = True
+            return
         if button in {64, 65}:
             down = button == 65
             if app.panel or r and (r.picture or r.select is not None):
@@ -87,6 +96,12 @@ class Terminal:
                 r.line(3 if down else -3)
             return
         if button == 32:
+            if self.drag and r and r.picture and not app.panel:
+                old_x, old_y = self.drag
+                r.viewer.drag(r.picture, x - old_x, y - old_y)
+                self.drag = x, y
+                r.dirty = True
+                return
             if (
                 self.drag
                 and r
@@ -121,6 +136,8 @@ class Terminal:
                 app.handle("left" if x < 2 else "right")
         elif right and r:
             app.help("picture")
+        elif r and r.picture:
+            self.drag = x, y
 
     def dispatch(self, press):
         key = press.key
@@ -144,14 +161,31 @@ class Terminal:
         else:
             self.app.handle(KEYS.get(key, key.value if isinstance(key, Keys) else key))
 
+    def resized(self):
+        self.remeasure = True
+        self.app.changed.set()
+
+    def retry_graphics(self):
+        if self.graphics.retry_needed and self.app.running:
+            self.resized()
+
     def paint(self):
         size = self.out.get_size()
+        if self.remeasure and os.name == "posix":
+            query = self.graphics.probe(sys.stdout.fileno(), first=self.screen is None)
+            if query:
+                self.out.write_raw(query)
+            if self.screen is None and self.graphics.retry_needed:
+                self.retry = asyncio.get_running_loop().call_later(0.12, self.retry_graphics)
+            self.remeasure = False
         if self.app.prefs.mouse != self.mouse:
             self.mouse = self.app.prefs.mouse
             flag = "h" if self.mouse else "l"
             self.out.write_raw(f"\033[?1000{flag}\033[?1002{flag}\033[?1006{flag}")
         self.screen = self.app.draw(size.columns, size.rows, self.plain)
-        self.out.write_raw(self.renderer.diff(self.screen) + self.app.output)
+        self.out.write_raw(
+            self.renderer.diff(self.screen, overlay=bool(self.app.panel)) + self.app.output
+        )
         self.app.output = ""
         self.out.flush()
 
@@ -164,7 +198,7 @@ class Terminal:
 
         handlers = []
         for name, callback in (
-            ("SIGWINCH", self.app.changed.set),
+            ("SIGWINCH", self.resized),
             ("SIGTERM", stop),
             ("SIGHUP", stop),
         ):
@@ -173,7 +207,7 @@ class Terminal:
                     loop.add_signal_handler(sig, callback)
                     handlers.append(sig)
         try:
-            with session(self.out, self.inp), self.inp.attach(self.ready):
+            with self.graphics.active(), session(self.out, self.inp), self.inp.attach(self.ready):
                 self.app.start(**start)
                 self.app.changed.set()
                 try:
@@ -199,6 +233,8 @@ class Terminal:
                     self.out.write_raw(self.renderer.delete_graphics())
                     if self.timer:
                         self.timer.cancel()
+                    if self.retry:
+                        self.retry.cancel()
         finally:
             for sig in handlers:
                 loop.remove_signal_handler(sig)

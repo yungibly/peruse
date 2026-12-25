@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS books (
 );
 CREATE INDEX IF NOT EXISTS by_digest ON books(digest);
 CREATE INDEX IF NOT EXISTS by_recent ON books(opened DESC);
+CREATE TABLE IF NOT EXISTS page_views (
+    book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+    state TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_page_view AFTER UPDATE OF status, digest ON books
+WHEN NEW.status='new' OR NEW.digest<>OLD.digest
+BEGIN
+    DELETE FROM page_views WHERE book_id=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS reading_excerpts (
     book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
     chapter TEXT NOT NULL,
@@ -517,6 +526,17 @@ class Library:
         )
         return (rows[0]["chapter"], rows[0]["passage"]) if rows else None
 
+    def page_view(self, book_id: int) -> dict:
+        rows = self._rows("SELECT state FROM page_views WHERE book_id=?", (book_id,))
+        if rows:
+            try:
+                state = json.loads(rows[0]["state"])
+                if isinstance(state, dict):
+                    return state
+            except (ValueError, TypeError):
+                pass
+        return {}
+
     def save(
         self,
         book_id: int,
@@ -525,6 +545,7 @@ class Library:
         seconds: float = 0,
         *,
         excerpt: tuple[str, str] | None = None,
+        page_view: dict | None = None,
     ) -> None:
         """Save the location and add elapsed seconds. A completed book stays complete."""
         with self._lock, self._db:
@@ -544,6 +565,11 @@ class Library:
                     book_id,
                 ),
             )
+            if page_view is not None and saved.rowcount:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO page_views VALUES (?, ?)",
+                    (book_id, json.dumps(page_view)),
+                )
             if excerpt and saved.rowcount:
                 self._db.execute(
                     "INSERT OR REPLACE INTO reading_excerpts VALUES (?, ?, ?)",
