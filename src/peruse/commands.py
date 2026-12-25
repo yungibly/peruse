@@ -140,6 +140,7 @@ def commands(context: str) -> list[Command]:
         Command(
             "v", "Select a passage to highlight, copy or annotate", keywords="clipboard quotation"
         ),
+        Command("V", "Focus on a paragraph", keywords="sentence line dim guided reading"),
         Command("b", "Toggle bookmark"),
         Command("a", "Add note"),
         Command("d", "Look up word in dictionary", keywords="define definition"),

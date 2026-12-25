@@ -91,14 +91,14 @@ def test_excerpts_follow_book_identity_and_clear_on_reset_or_replacement(tmp_pat
 def test_lazy_page_excerpt_only_uses_already_rendered_rows():
     reader = SimpleNamespace(
         book=SimpleNamespace(sections=object(), page=True),
-        pos=Position(4),
+        resume_pos=Position(4),
         picture=None,
         rows=[Row(Position(4), "A lantern"), Row(Position(5), "Next page")],
     )
     assert Shelf.excerpt(reader) == ("Page 5", "A lantern")
-    reader.pos = Position(4, 1)
+    reader.resume_pos = Position(4, 1)
     assert Shelf.excerpt(reader) is None
-    reader.pos = Position(5)
+    reader.resume_pos = Position(5)
     assert Shelf.excerpt(reader) is None
     reader.rows = []
     assert Shelf.excerpt(reader) is None

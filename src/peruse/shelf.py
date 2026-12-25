@@ -110,7 +110,7 @@ class Shelf:
     @staticmethod
     def excerpt(reader) -> tuple[str, str] | None:
         """Keep a few lines at the saved position without loading another page."""
-        pos, book = reader.pos, reader.book
+        pos, book = reader.resume_pos, reader.book
         if isinstance(book.sections, (list, tuple)):
             blocks = book.sections[pos.section].blocks
             for i in range(pos.block, min(len(blocks), pos.block + 6)):

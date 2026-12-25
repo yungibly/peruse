@@ -248,15 +248,20 @@ class Excerpt:
     match: tuple[int, int] | None = None
 
     def draw(self, out, y, x, width, height):
-        out.put(y, x, self.title, "muted", width, shorten=True)
+        if self.title:
+            out.put(y, x, self.title, "muted", width, shorten=True)
+        else:
+            y -= 1
+            height += 1
         a, b = self.match or (0, 0)
         rows = list(wrap(Block(self.text), 0, 0, width))
         hit = next((i for i, row in enumerate(rows) if row.end > a), 0)
         start = max(0, min(hit - int(height > 1), len(rows) - height))
-        for row in rows[start : start + height]:
+        for i, row in enumerate(rows[start : start + height], start):
             y += 1
             if b <= row.pos.offset or a >= row.end:
-                out.put(y, x, row.text)
+                last = i + 1 == start + height < len(rows)
+                out.put(y, x, _excerpt_end(row.text, width) if last else row.text)
                 continue
             lo, hi = max(0, a - row.pos.offset), b - row.pos.offset
             stop = out.put(y, x, row.text[:lo])
@@ -295,6 +300,8 @@ class Panel:
     reference: Excerpt | None = None
     first: int | None = None
     last_index: int | None = None
+    expanded: bool = False
+    progress: float | None = None
 
     def options(self) -> Sequence[Choice]:
         if self.filtered and self.field and self.field.value.strip():
@@ -449,6 +456,57 @@ class Panel:
                     footer = [("Tab", "actions"), ("Esc", "clear")]
         hints(out, left, width, footer, bottom)
 
+    def find_bar(self, out: Screen, measure: int):
+        """Edit a query on the page. Tab switches to the complete result list."""
+        width = min(max(48, measure), out.w - 4)
+        left = (out.w - width) // 2
+        count = len(self.entries)
+        typed = bool(self.field.value.strip())
+        self.limit = max(0, count - 1)
+        self.page_size = max(1, out.h // 2)
+        self.move(0)
+        out.targets.clear()
+        y = out.h - 1
+        out.clear_row(y)
+        if count:
+            hints(
+                out,
+                left,
+                width,
+                [
+                    ("Enter", "read"),
+                    ("↑ ↓", "match"),
+                    ("Tab", "list"),
+                    self.footer[2],
+                    ("Esc", "back"),
+                ],
+            )
+            status = f"{self.index + 1} / {count}"
+            label = self.entries[self.index].right
+            if label and cells(label + status) + 18 <= width:
+                status = label + "   " + status
+            y -= 1
+            out.clear_row(y)
+        elif typed:
+            status = ""
+            out.put(y, left, self.message, "muted", width, shorten=True)
+            y -= 1
+            out.clear_row(y)
+        else:
+            status = " ".join(self.footer[2]) + "   Esc back" if width >= 48 else ""
+        if count or typed:
+            out.clear_row(y - 1)
+        marker = "/ " if self.title == "Find in book" else ".* "
+        start = out.put(y, left, marker, "bold accent", action=("key", "c-r"))
+        space = width - (start - left) - (cells(status) + 2 if status else 0)
+        self.field.draw(out, y, start, space, self.placeholder if count else self.title)
+        if status:
+            x = left + width - cells(status)
+            if count:
+                out.put(y, x, status, "muted", action=("key", "tab"))
+            else:
+                hints(out, x, cells(status), [self.footer[2], ("Esc", "back")])
+
 
 def _heading(out, y, left, width, title, controls):
     gap = 2 if width >= 35 else 1
@@ -481,7 +539,8 @@ class Editor:
         self.quote = quote[: min(3, out.h // 6)]
         if len(quote) > len(self.quote):
             self.quote[-1] = _excerpt_end(self.quote[-1], self.width - 2)
-        overhead = 2 + len(self.quote) + self.gap * 2
+        self.seek = panel.progress is not None and out.h >= 10
+        overhead = 2 + len(self.quote) + self.gap * 2 + self.seek
         available = out.h // 3 if inline else out.h - overhead - self.gap * 2
         self.count = min(len(self.rows), max(1, available))
         self.height = overhead + self.count
@@ -498,8 +557,22 @@ class Editor:
         controls = []
         if len(self.rows) > self.count:
             controls = [(f"{self.caret + 1}/{len(self.rows)}", None)]
-        _heading(out, top, left, width, panel.title, controls)
+        elif self.seek:
+            controls = [(f"{round(panel.progress * 100)}%", None)]
+        if self.seek:
+            label = controls[0][0]
+            out.put(top, left, panel.title, "bold", width - cells(label) - 1)
+            out.put(top, left + width - cells(label), label, "muted")
+        else:
+            _heading(out, top, left, width, panel.title, controls)
         y = top + 1
+        if self.seek:
+            here = round(panel.progress * (width - 1))
+            out.put(y, left, "━" * here + "●", "accent")
+            out.put(y, left + here + 1, "─" * (width - here - 1), "muted")
+            for index in range(width):
+                out.target(y, left + index, 1, ("seek", index / (width - 1)))
+            y += 1
         for line in self.quote:
             out.put(y, left, "│", "muted")
             out.put(y, left + 2, line, "italic")

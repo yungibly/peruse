@@ -43,6 +43,7 @@ class App:
         self.output = ""
         self.last_input = self.last_save = time.monotonic()
         self.loading = 0
+        self.size = (0, 0)
 
     def run_task(self, coro):
         async def safe():
@@ -158,7 +159,13 @@ class App:
     def save(self):
         r = self.reader
         if r and (r.dirty or r.elapsed > 0.1):
-            self.db.save(r.item.id, r.pos, min(0.999, r.progress.fraction(r.pos)), r.elapsed)
+            self.db.save(
+                r.item.id,
+                r.resume_pos,
+                min(0.999, r.progress.fraction(r.resume_pos)),
+                r.elapsed,
+                excerpt=self.shelf.excerpt(r),
+            )
             r.dirty = False
             r.elapsed = 0
             r.item = self.db.get(r.item.id) or r.item
@@ -420,19 +427,38 @@ class App:
         )
 
     def draw(self, w, h, plain=False):
+        self.size = w, h
         out = Screen(w, h, self.prefs.theme, plain)
         if w < 20 or h < 6:
             out.centered(h // 2, "Enlarge terminal", "muted")
+        elif (
+            self.panel
+            and self.panel.tag == "search"
+            and not self.panel.expanded
+            and self.can_preview_search()
+        ):
+            try:
+                self.tools.draw_search(out)
+            except ERRORS as exc:
+                self.message("Cannot display match", str(exc))
+                out = Screen(w, h, self.prefs.theme, plain)
+                self.panel.draw(out)
         elif self.panel and (
             not self.reader
             or self.reader.picture
             or self.panel.parent
             or self.panel.tag not in {"settings", "footnote", "prompt", "selection"}
         ):
+            if self.panel.tag == "search":
+                self.panel.footer[1] = (
+                    ("Tab", "page") if self.can_preview_search() else ("↑ ↓", "match")
+                )
             self.panel.draw(out)
         elif self.reader:
             try:
-                self.reader.draw(out)
+                self.reader.draw(
+                    out, preview_footer=bool(self.panel and self.panel.tag == "settings")
+                )
                 if self.panel and self.panel.tag == "selection" and self.reader.select is None:
                     self.dismiss()
                 if self.panel:
@@ -458,6 +484,9 @@ class App:
             else:
                 out.centered(h - 1, cut(clean(self.notify), w, "…"), "accent")
         return out
+
+    def can_preview_search(self):
+        return self.reader and not self.reader.picture and self.size[1] >= 10
 
     def handle(self, key, paste=""):
         try:
@@ -510,6 +539,9 @@ class App:
             if key == "tab" and tag == "shelf":
                 p.field = None
                 self.shelf.refresh()
+                return
+            if key == "tab" and tag == "search" and self.can_preview_search():
+                p.expanded = not p.expanded
                 return
             if key == "c-r" and tag == "search":
                 self.tools.pattern = not self.tools.pattern
@@ -585,6 +617,8 @@ class App:
             return
         elif kind == "cursor" and self.panel and self.panel.field:
             self.panel.field.cursor = value
+        elif kind == "seek" and self.panel and self.panel.progress is not None:
+            self.panel.choose(f"{value * 100}%")
         elif kind == "key":
             self.key(value)
         elif kind == "link":
@@ -715,6 +749,11 @@ class App:
         if key == "escape" and r.match:
             r.match = None
             return
+        if (key == "V" or (key == "escape" and r.focus is not None)) and not r.picture:
+            r.toggle_focus()
+            if r.focus is not None:
+                self.say("↑ ↓ move focus   V leave focus", 2)
+            return
         if key in {"?", ":", "f1"}:
             self.help("picture" if r.picture else "reader")
             return
@@ -732,9 +771,12 @@ class App:
         elif key == "c-p":
             self.switcher()
         elif key == "r":
-            self.open(r.item.path, r.pos, reload=True)
+            self.open(r.item.path, r.resume_pos, reload=True)
         elif key in {" ", "left"}:
             self.turn(1 if key == " " else -1)
+        elif r.focus is not None and key in {"up", "down"}:
+            if not r.step_focus(1 if key == "down" else -1):
+                self.say("End of book" if key == "down" else "Beginning of book")
         elif key in {"up", "down", "c-u", "c-d"}:
             r.line(
                 (1 if key in {"down", "c-d"} else -1)
@@ -786,7 +828,9 @@ class App:
         elif key in {"s", "m", "2"}:
             name = {"s": "footer", "m": "minutes", "2": "spread"}[key]
             self.preference(name, not getattr(self.prefs, name), key != "s")
-            if key == "2" and self.prefs.spread and r.columns == 1:
+            if key == "s" and self.prefs.footer:
+                self.say("Progress on", 1.2)
+            elif key == "2" and self.prefs.spread and self.size[0] < 100:
                 self.say("Two columns at 100 cells or wider")
             elif key == "m" and self.prefs.minutes and not self.prefs.footer:
                 self.say(r.chapter_estimate() if self.prefs.chapter_time else r.estimate())
@@ -803,6 +847,8 @@ class App:
         elif key == ",":
             self.settings()
         elif key == "A" and not r.picture:
+            if r.focus is not None:
+                r.toggle_focus()
             r.automatic = not r.automatic
             r.next_step = time.monotonic() + 1.5
             self.say(f"Scrolling at {self.prefs.pace} wpm   A pauses" if r.automatic else "Paused")
