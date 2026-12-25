@@ -1,0 +1,657 @@
+"""Peruse's local collection, reading history and annotations.
+
+Only the database is managed here. Import, remove and prune never write to a
+book. File inspection happens outside the SQLite lock so a background scan can
+run alongside the reader. Progress and annotations refer to stable book IDs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import threading
+import time
+import unicodedata
+from collections.abc import Iterable, Iterator
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any, Self
+
+from .library_progress import Progress
+from .model import BookError, Metadata, Position
+
+__all__ = ["Annotation", "Item", "Library", "Progress", "Scan"]
+
+
+@dataclass(frozen=True, slots=True)
+class Item:
+    id: int
+    path: Path
+    meta: Metadata
+    added: float
+    opened: float
+    favorite: bool
+    status: str
+    progress: float
+    pos: Position
+    seconds: float
+    missing: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Annotation:
+    id: int
+    book_id: int
+    kind: str
+    pos: Position
+    text: str
+    note: str
+    chapter: str
+    created: float
+
+
+@dataclass(slots=True)
+class Scan:
+    added: int = 0
+    updated: int = 0
+    moved: int = 0
+    missing: int = 0
+    errors: list[str] = field(default_factory=list)
+    cancelled: bool = False
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT UNIQUE NOT NULL,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    digest BLOB NOT NULL,
+    metadata TEXT NOT NULL,
+    searchable TEXT NOT NULL,
+    added REAL NOT NULL,
+    opened REAL NOT NULL DEFAULT 0,
+    favorite INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reading', 'finished')),
+    progress REAL NOT NULL DEFAULT 0,
+    section INTEGER NOT NULL DEFAULT 0,
+    block INTEGER NOT NULL DEFAULT 0,
+    offset INTEGER NOT NULL DEFAULT 0,
+    seconds REAL NOT NULL DEFAULT 0,
+    missing INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS by_digest ON books(digest);
+CREATE INDEX IF NOT EXISTS by_recent ON books(opened DESC);
+CREATE TABLE IF NOT EXISTS annotations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('bookmark', 'highlight', 'note')),
+    section INTEGER NOT NULL,
+    block INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    note TEXT NOT NULL,
+    chapter TEXT NOT NULL,
+    created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS by_location ON annotations(book_id, section, block, offset);
+CREATE TABLE IF NOT EXISTS roots (path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS ignored (path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+def _home() -> Path:
+    if override := os.getenv("PERUSE_HOME"):
+        return Path(override).expanduser()
+    data = Path(os.getenv("XDG_DATA_HOME", "")).expanduser()
+    return (data if data.is_absolute() else Path.home() / ".local" / "share") / "peruse"
+
+
+def _canonical(path: Path) -> Path:
+    return Path(path).expanduser().resolve()
+
+
+def _supported(path: Path) -> bool:
+    from .formats import supported
+
+    return supported(path)
+
+
+def _metadata(path: Path) -> Metadata:
+    from .formats import metadata
+
+    try:
+        return metadata(path)
+    except BookError:
+        raise
+    except Exception as exc:
+        # A corrupt book can raise format-specific exceptions deep in a parser.
+        raise BookError(f"Could not read metadata for {path.name}. {exc}") from exc
+
+
+def _fold(value: str) -> str:
+    return "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", value.casefold())
+        if not unicodedata.combining(ch)
+    )
+
+
+def _natural(value: str) -> tuple:
+    # Extremely long runs of digits in untrusted metadata can exceed int's limit.
+    return tuple(
+        (0, int(s)) if s.isdecimal() and len(s) < 32 else (1, s)
+        for s in re.split(r"(\d+)", _fold(value))
+    )
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _checkpoint(stop: threading.Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise _Cancelled
+
+
+def _digest(path: Path, stop: threading.Event | None) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while data := stream.read(1024 * 1024):
+            _checkpoint(stop)
+            digest.update(data)
+    return digest.digest()
+
+
+def _missing(path: Path) -> bool:
+    try:
+        return not stat.S_ISREG(path.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        # A temporary permission or device error should never cause pruning.
+        return False
+
+
+def _item(row: sqlite3.Row) -> Item:
+    return Item(
+        row["id"],
+        Path(row["path"]),
+        Metadata(**json.loads(row["metadata"])),
+        row["added"],
+        row["opened"],
+        bool(row["favorite"]),
+        row["status"],
+        1.0 if row["status"] == "finished" else row["progress"],
+        Position(row["section"], row["block"], row["offset"]),
+        row["seconds"],
+        bool(row["missing"]),
+    )
+
+
+def _annotation(row: sqlite3.Row) -> Annotation:
+    return Annotation(
+        row["id"],
+        row["book_id"],
+        row["kind"],
+        Position(row["section"], row["block"], row["offset"]),
+        row["text"],
+        row["note"],
+        row["chapter"],
+        row["created"],
+    )
+
+
+class Library:
+    """An independently closable SQLite connection shared by the UI and scanner."""
+
+    def __init__(self, home: Path | None = None):
+        self.home = _canonical(home if home is not None else _home())
+        self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._scans: set[threading.Event] = set()
+        self._closed = False
+        self._db = sqlite3.connect(
+            self.home / "library.sqlite3", timeout=10, check_same_thread=False
+        )
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA foreign_keys = ON")
+        self._db.executescript(_SCHEMA)
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self.cancel_scan()
+            # Let a parser already in flight return without blocking the UI.
+            if not self._scans:
+                self._db.close()
+
+    def cancel_scan(self) -> None:
+        """Stop active scans at their next checkpoint. Completed imports stay saved."""
+        with self._lock:
+            for stop in self._scans:
+                stop.set()
+
+    def _rows(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._db.execute(sql, args).fetchall()
+
+    def _write(self, sql: str, args: tuple = ()) -> None:
+        with self._lock, self._db:
+            self._db.execute(sql, args)
+
+    def get(self, book_id: int) -> Item | None:
+        rows = self._rows("SELECT * FROM books WHERE id=?", (book_id,))
+        return _item(rows[0]) if rows else None
+
+    def find(self, path: Path) -> Item | None:
+        rows = self._rows("SELECT * FROM books WHERE path=?", (str(_canonical(path)),))
+        return _item(rows[0]) if rows else None
+
+    def recent(self) -> Item | None:
+        """Most recently opened book that still exists, even before a rescan."""
+        rows = self._rows("SELECT id, path FROM books WHERE opened>0 ORDER BY opened DESC")
+        for row in rows:
+            if not _missing(Path(row["path"])):
+                return self.get(row["id"])
+        return None
+
+    def items(self, query: str = "", sort: str = "recent", filter: str = "all") -> list[Item]:
+        """Search for all query words in any combination of the indexed fields."""
+        filters = {
+            "all": "1",
+            "new": "status='new'",
+            "reading": "status='reading'",
+            "finished": "status='finished'",
+            "favorites": "favorite=1",
+            "missing": "missing=1",
+        }
+        if filter not in filters:
+            raise ValueError(f"Unknown library filter {filter!r}")
+        terms = tuple(dict.fromkeys(_fold(query).split()))
+        sql = (
+            "SELECT * FROM books WHERE "
+            + filters[filter]
+            + " AND instr(searchable, ?) > 0" * len(terms)
+        )
+        orders = {
+            "recent": "opened DESC, added DESC, id DESC",
+            "added": "added DESC, id DESC",
+            "progress": "CASE WHEN status='finished' THEN 1 ELSE progress END DESC, opened DESC",
+        }
+        if sort in orders:
+            sql += " ORDER BY missing, " + orders[sort]
+        items = [_item(row) for row in self._rows(sql, terms)]
+        if sort in orders:
+            return items
+        if sort not in ("title", "author", "series"):
+            raise ValueError(f"Unknown library sort {sort!r}")
+
+        def sort_key(item: Item) -> tuple:
+            meta = item.meta
+            if sort == "series":
+                group = (not meta.series, _natural(meta.series), _natural(str(meta.number)))
+            elif sort == "author":
+                group = (not meta.author, _natural(meta.author))
+            else:
+                group = ()
+            return (item.missing, *group, _natural(meta.title), item.path)
+
+        return sorted(items, key=sort_key)
+
+    def set_favorite(self, book_id: int, favorite: bool) -> None:
+        self._write("UPDATE books SET favorite=? WHERE id=?", (bool(favorite), book_id))
+
+    def mark_opened(self, book_id: int) -> None:
+        self._write(
+            """UPDATE books SET opened=?,
+               status=CASE WHEN status='new' THEN 'reading' ELSE status END WHERE id=?""",
+            (time.time(), book_id),
+        )
+
+    def save(self, book_id: int, pos: Position, progress: float, seconds: float = 0) -> None:
+        """Save the location and add elapsed seconds. A completed book stays complete."""
+        self._write(
+            """UPDATE books SET section=?, block=?, offset=?, opened=?, seconds=seconds+?,
+               progress=?,
+               status=CASE WHEN status='finished' OR ?>=1 THEN 'finished' ELSE 'reading' END
+               WHERE id=?""",
+            (
+                pos.section,
+                pos.block,
+                pos.offset,
+                time.time(),
+                max(0.0, seconds),
+                min(1.0, max(0.0, progress)),
+                progress,
+                book_id,
+            ),
+        )
+
+    def set_status(self, book_id: int, status: str) -> None:
+        """Marking a book new clears its position but keeps notes and reading time."""
+        if status == "new":
+            self._write(
+                """UPDATE books SET status='new', section=0, block=0, offset=0,
+                   progress=0, opened=0 WHERE id=?""",
+                (book_id,),
+            )
+        elif status in {"finished", "reading"}:
+            # Keep the true position for a later return to reading.
+            self._write("UPDATE books SET status=? WHERE id=?", (status, book_id))
+        else:
+            raise ValueError(f"Unknown reading status {status!r}")
+
+    def setting(self, key: str, default: Any = None) -> Any:
+        rows = self._rows("SELECT value FROM settings WHERE key=?", (key,))
+        return json.loads(rows[0]["value"]) if rows else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self._write(
+            "INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
+            (key, json.dumps(value, allow_nan=False)),
+        )
+
+    def roots(self) -> list[Path]:
+        return [Path(row["path"]) for row in self._rows("SELECT path FROM roots ORDER BY path")]
+
+    def untrack(self, path: Path) -> None:
+        """Stop discovering new books here. Keep already imported items."""
+        self._write("DELETE FROM roots WHERE path=?", (str(_canonical(path)),))
+
+    def remove(self, book_id: int) -> None:
+        """Forget this book and exclude its exact path until explicitly re-added."""
+        with self._lock, self._db:
+            # A symlink inside a tracked folder can point outside that folder.
+            self._db.execute(
+                "INSERT OR IGNORE INTO ignored SELECT path FROM books WHERE id=?", (book_id,)
+            )
+            self._db.execute("DELETE FROM books WHERE id=?", (book_id,))
+
+    def _check_files(self, *, prune: bool = False, stop: threading.Event | None = None) -> int:
+        # Check outside the lock. Match id *and* path in case a file moved in the meantime.
+        rows = self._rows("SELECT id, path, missing FROM books")
+        gone, back = [], []
+        count = 0
+        for row in rows:
+            _checkpoint(stop)
+            key = (row["id"], row["path"])
+            if _missing(Path(row["path"])):
+                count += 1
+                if prune or not row["missing"]:
+                    gone.append(key)
+            elif row["missing"]:
+                back.append(key)
+        with self._lock, self._db:
+            _checkpoint(stop)
+            query = "DELETE FROM books" if prune else "UPDATE books SET missing=1"
+            self._db.executemany(query + " WHERE id=? AND path=?", gone)
+            self._db.executemany("UPDATE books SET missing=0 WHERE id=? AND path=?", back)
+        return count
+
+    def prune(self) -> int:
+        """Forget missing books and their annotations. Recheck the disk first."""
+        return self._check_files(prune=True)
+
+    def add(self, path: Path, meta: Metadata | None = None) -> Item:
+        """Explicit file imports also restore previously excluded paths."""
+        path = _canonical(path)
+        self._index(path, meta, explicit=True)
+        item = self.find(path)
+        if item is None:
+            raise BookError(f"{path.name} was removed from the library during import.")
+        return item
+
+    def _index(
+        self,
+        path: Path,
+        meta: Metadata | None = None,
+        *,
+        explicit: bool,
+        stop: threading.Event | None = None,
+    ) -> str:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or not _supported(path):
+            raise BookError(f"Unsupported book file: {path.name}")
+        key = (str(path),)
+        rows = self._rows("SELECT size, mtime, digest, missing FROM books WHERE path=?", key)
+        signature = info.st_size, info.st_mtime_ns
+        unchanged = bool(rows) and (rows[0]["size"], rows[0]["mtime"]) == signature
+        if unchanged and meta is None:
+            if rows[0]["missing"]:
+                self._write("UPDATE books SET missing=0 WHERE path=?", key)
+            return ""
+
+        # Only new or modified files need a content hash. A matching copy is a
+        # separate item unless the original has actually disappeared.
+        digest = rows[0]["digest"] if unchanged else _digest(path, stop)
+        moved = None
+        if not rows:
+            for row in self._rows("SELECT id, path FROM books WHERE digest=?", (digest,)):
+                if _missing(Path(row["path"])):
+                    moved = row
+                    break
+
+        _checkpoint(stop)
+        if meta is None:
+            meta = _metadata(path)
+        if not unchanged:
+            after = path.stat()
+            if signature != (after.st_size, after.st_mtime_ns):
+                raise BookError("File changed during import. Try refreshing the library.")
+        searchable = _fold(
+            " ".join((meta.title, meta.author, meta.series, str(meta.number), str(path)))
+        )
+        fields = (*key, *signature, digest, json.dumps(asdict(meta)), searchable, time.time())
+
+        with self._lock, self._db:
+            _checkpoint(stop)
+            if explicit:
+                self._db.execute("DELETE FROM ignored WHERE path=?", key)
+            elif self._db.execute("SELECT 1 FROM ignored WHERE path=?", key).fetchone():
+                return ""  # The reader removed this book while metadata was loading.
+            if moved:
+                cursor = self._db.execute(
+                    "UPDATE OR IGNORE books SET path=? WHERE id=? AND path=? AND digest=?",
+                    (*key, moved["id"], moved["path"], digest),
+                )
+                if not cursor.rowcount:
+                    moved = None
+            # Don't replace the row (and cascade-delete its annotations). Only the
+            # importer-owned fields change, even if a position was just saved.
+            self._db.execute(
+                """INSERT INTO books (path, size, mtime, digest, metadata, searchable, added)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(path) DO UPDATE SET
+                     size=excluded.size, mtime=excluded.mtime, digest=excluded.digest,
+                     metadata=excluded.metadata, searchable=excluded.searchable, missing=0""",
+                fields,
+            )
+        return "moved" if moved else "updated" if rows else "added"
+
+    def _walk(self, root: Path, errors: list[str], stop: threading.Event) -> Iterator[Path]:
+        from .formats.doc_images import IMAGES
+
+        def report(error: OSError) -> None:
+            errors.append(str(error))
+
+        # Covers and extracted artwork are common alongside ebooks. Standalone
+        # images can still be opened directly or imported as explicit paths.
+        artwork = IMAGES | {".svg"}
+        for directory, dirs, files in os.walk(root, onerror=report):
+            _checkpoint(stop)
+            dirs.sort()
+            for name in sorted(files):
+                _checkpoint(stop)
+                path = Path(directory, name)
+                if path.suffix.lower() not in artwork and _supported(path):
+                    yield path
+
+    def scan(self, paths: Iterable[Path] = ()) -> Scan:
+        """Import files and track folders, or rescan everything if no paths are given.
+
+        Errors are per-file. Missing books are kept until explicitly pruned so a
+        disconnected disk or a directory rename doesn't discard reading history.
+        """
+        result = Scan()
+        stop = threading.Event()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Library is closed")
+            self._scans.add(stop)
+        try:
+            self._scan(paths, result, stop)
+        except _Cancelled:
+            result.cancelled = True
+        finally:
+            with self._lock:
+                self._scans.remove(stop)
+                if self._closed and not self._scans:
+                    self._db.close()
+        return result
+
+    def _scan(self, paths: Iterable[Path], result: Scan, stop: threading.Event) -> None:
+        sources = [paths] if isinstance(paths, (str, Path)) else list(paths)
+        rescan = not sources
+        if rescan:
+            sources = self.roots()
+        ignored = {Path(row["path"]) for row in self._rows("SELECT path FROM ignored")}
+        seen: set[Path] = set()
+
+        def visit(path: Path, *, explicit: bool = False) -> None:
+            _checkpoint(stop)
+            try:
+                path = _canonical(path)
+                if path in seen or (not explicit and path in ignored):
+                    return
+                seen.add(path)
+                change = self._index(path, explicit=explicit, stop=stop)
+            except (BookError, OSError, ValueError, RuntimeError) as exc:
+                result.errors.append(f"{path}: {exc}")
+                return
+            if change == "added":
+                result.added += 1
+            elif change == "updated":
+                result.updated += 1
+            elif change == "moved":
+                result.moved += 1
+
+        for source in sources:
+            _checkpoint(stop)
+            try:
+                path = _canonical(source)
+                if path.is_dir():
+                    if not rescan:
+                        self._write("INSERT OR IGNORE INTO roots VALUES (?)", (str(path),))
+                    for candidate in self._walk(path, result.errors, stop):
+                        visit(candidate)
+                elif rescan:
+                    result.errors.append(f"Library folder unavailable: {path}")
+                else:
+                    visit(path, explicit=True)
+            except (OSError, RuntimeError) as exc:
+                result.errors.append(f"{source}: {exc}")
+
+        if rescan:
+            for row in self._rows("SELECT path FROM books"):
+                _checkpoint(stop)
+                path = Path(row["path"])
+                if path not in seen and not _missing(path):
+                    visit(path)
+        result.missing = self._check_files(stop=stop)
+
+    def annotate(
+        self,
+        book_id: int,
+        kind: str,
+        pos: Position,
+        text: str = "",
+        note: str = "",
+        chapter: str = "",
+    ) -> Annotation:
+        if kind not in {"bookmark", "highlight", "note"}:
+            raise ValueError(f"Unknown annotation type {kind!r}")
+        created = time.time()
+        with self._lock, self._db:
+            cursor = self._db.execute(
+                """INSERT INTO annotations
+                   (book_id, kind, section, block, offset, text, note, chapter, created)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (book_id, kind, pos.section, pos.block, pos.offset, text, note, chapter, created),
+            )
+            return Annotation(cursor.lastrowid, book_id, kind, pos, text, note, chapter, created)
+
+    def annotations(self, book_id: int | None = None) -> list[Annotation]:
+        where = " WHERE book_id=?" if book_id is not None else ""
+        rows = self._rows(
+            "SELECT * FROM annotations" + where + " ORDER BY book_id, section, block, offset, id",
+            (book_id,) if book_id is not None else (),
+        )
+        return [_annotation(row) for row in rows]
+
+    def delete_annotation(self, annotation_id: int) -> None:
+        self._write("DELETE FROM annotations WHERE id=?", (annotation_id,))
+
+    def edit_annotation(self, annotation_id: int, note: str) -> None:
+        self._write("UPDATE annotations SET note=? WHERE id=?", (note, annotation_id))
+
+    def export(self, book_id: int | None = None) -> str:
+        """Render a portable Markdown notebook, grouped by book and chapter."""
+        with self._lock:
+            notes = self.annotations(book_id)
+            books = {i: self.get(i) for i in dict.fromkeys(a.book_id for a in notes)}
+        lines = ["# Reading notes", ""] if book_id is None else []
+        if not notes:
+            return "# Reading notes\n\nNo annotations yet.\n"
+        heading = "##" if book_id is None else "#"
+        current_book = current_section = None
+        for ann in notes:
+            if current_book != ann.book_id:
+                item = books[ann.book_id]
+                if item is None:
+                    continue
+                lines.extend([f"{heading} {_heading(item.meta.title)}", ""])
+                if item.meta.author:
+                    lines.extend([f"*{_heading(item.meta.author)}*", ""])
+                current_book = ann.book_id
+                current_section = None
+            pos = ann.pos
+            if current_section != (pos.section, ann.chapter):
+                chapter = _heading(ann.chapter) or f"Section {pos.section + 1}"
+                lines.extend([f"{heading}# {chapter}", ""])
+                current_section = (pos.section, ann.chapter)
+            location = f"Section {pos.section + 1}, block {pos.block + 1}"
+            if pos.offset:
+                location += f", character {pos.offset + 1}"
+            when = date.fromtimestamp(ann.created).isoformat()
+            lines.extend([f"**{ann.kind.title()}** · {location} · {when}", ""])
+            if ann.text:
+                lines.extend("> " + _plain(line) for line in ann.text.splitlines())
+                lines.append("")
+            if ann.note:
+                lines.extend(_plain(line) for line in ann.note.splitlines())
+                lines.append("")
+        return "\n".join(lines).rstrip() + "\n"
+
+
+def _plain(text: str) -> str:
+    # Preserve literal prose when a quotation contains markup, links or HTML.
+    text = re.sub(r"([\\*_\x60\[\]<>~|])", r"\\\1", text)
+    return re.sub(r"^(\s*)([#\-+=])", r"\1\\\2", text)
+
+
+def _heading(text: str) -> str:
+    return _plain(" ".join(text.split()))

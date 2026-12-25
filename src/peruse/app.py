@@ -1,0 +1,578 @@
+"""Peruse's event-driven application controller."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import sqlite3
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from . import formats
+from .commands import DISPLAY, commands
+from .library import Library
+from .model import BookError, Position
+from .panels import Choice, Field, Panel
+from .reading import Preferences, Reading
+from .readtools import ReadTools
+from .screen import THEMES, Screen
+from .shelf import Shelf
+
+ERRORS = (OSError, BookError, ValueError, sqlite3.Error)
+
+
+class App:
+    def __init__(self, db: Library):
+        self.db = db
+        self.prefs = Preferences.load(db)
+        if self.prefs.theme not in THEMES:
+            self.prefs.theme = "Terminal"
+        self.reader: Reading | None = None
+        self.panel: Panel | None = None
+        self.shelf = Shelf(self)
+        self.tools = ReadTools(self)
+        self.running = True
+        self.notify = ""
+        self.expiry = 0.0
+        self.jobs: set[asyncio.Task] = set()
+        self.retired = []
+        self.changed = asyncio.Event()
+        self.output = ""
+        self.last_input = self.last_save = time.monotonic()
+        self.loading = 0
+
+    def run_task(self, coro):
+        async def safe():
+            try:
+                await coro
+            except ERRORS as exc:
+                self.message("Could not finish", str(exc))
+            except Exception as exc:  # noqa: BLE001 - surface a background task failure in the TUI
+                self.message("Unexpected problem", f"{type(exc).__name__} · {exc}")
+            finally:
+                self.changed.set()
+
+        job = asyncio.create_task(safe())
+        self.jobs.add(job)
+        job.add_done_callback(self.jobs.discard)
+
+    def start(self, path: Path | None = None, query="", paths=()):
+        if path:
+            self.open(path)
+        else:
+            self.shelf.show(query)
+            if paths:
+                self.shelf.scan(paths)
+            elif self.db.roots():
+                self.shelf.scan(quiet=True)
+
+    def open(self, path: Path, position: Position | None = None):
+        if self.reader and self.reader.item.path == path.resolve():
+            if position is not None:
+                self.reader.move_to(position, True)
+            self.panel = None
+            self.db.mark_opened(self.reader.item.id)
+            return
+        self.save()
+        self.loading += 1
+        ticket = self.loading
+        waiting = Panel("Opening…", "loading", body=path.name, footer=[("Esc", "cancel")])
+        self.present(waiting)
+
+        def load():
+            book = formats.open_book(path)
+            try:
+                item = self.db.add(path, book.meta)
+                reader = Reading(book, item, self.prefs, self.db.annotations(item.id))
+                if position is not None:
+                    reader.move_to(position)
+                return reader
+            except BaseException:
+                if book.close:
+                    book.close()
+                raise
+
+        async def run():
+            try:
+                reader = await asyncio.to_thread(load)
+            except ERRORS as exc:
+                if self.panel is waiting:
+                    self.dismiss()
+                    self.message("Cannot open book", str(exc))
+                return
+            if ticket != self.loading or self.panel is not waiting or not self.running:
+                if reader.book.close:
+                    reader.book.close()
+                return
+            self.retire()
+            self.reader = reader
+            self.panel = None
+            self.db.mark_opened(reader.item.id)
+            reader.item = self.db.get(reader.item.id)
+            if not self.db.setting("introduced", False):
+                self.say("Space next   Tab library   ? controls   q quit", 5)
+                self.db.set_setting("introduced", True)
+
+        self.run_task(run())
+
+    def retire(self):
+        self.tools.stop.set()
+        if self.reader:
+            self.save()
+            if self.reader.book.close:
+                self.retired.append(self.reader.book.close)
+            self.reader = None
+
+    def save(self):
+        r = self.reader
+        if r and (r.dirty or r.elapsed > 0.1):
+            self.db.save(r.item.id, r.pos, min(0.999, r.progress.fraction(r.pos)), r.elapsed)
+            r.dirty = False
+            r.elapsed = 0
+            r.item = self.db.get(r.item.id) or r.item
+        self.last_save = time.monotonic()
+
+    async def shutdown(self):
+        self.running = False
+        self.tools.stop.set()
+        self.db.cancel_scan()
+        if self.jobs:
+            await asyncio.gather(*self.jobs, return_exceptions=True)
+        self.retire()
+        for close in self.retired:
+            close()
+        self.retired.clear()
+
+    def tick(self):
+        now = time.monotonic()
+        if not self.jobs and self.retired:
+            for close in self.retired:
+                close()
+            self.retired.clear()
+        if self.notify and now >= self.expiry:
+            self.notify = ""
+            self.changed.set()
+        r = self.reader
+        if r:
+            r.tick(not self.panel and (r.automatic or now - self.last_input < 180))
+            if r.automatic and not self.panel and now >= r.next_step:
+                if r.after is None:
+                    r.automatic = False
+                    self.say("End of book")
+                elif r.rows:
+                    words = len(r.rows[0].text.split())
+                    r.line(1)
+                    r.next_step = now + max(0.45, 60 * words / self.prefs.pace)
+                self.changed.set()
+            if now - self.last_save >= 4:
+                self.save()
+
+    def say(self, text, seconds=2.8):
+        self.notify, self.expiry = text, time.monotonic() + seconds
+        self.changed.set()
+
+    def present(self, panel, *, root=False, replace=False):
+        if self.reader:
+            self.reader.automatic = False
+        if not root:
+            panel.parent = self.panel.parent if replace and self.panel else self.panel
+        self.panel = panel
+        self.changed.set()
+
+    def dismiss(self):
+        if not self.panel:
+            return
+        old = self.panel
+        if old.tag == "search":
+            self.tools.stop.set()
+        self.panel = old.parent
+        if self.panel is None and self.reader is None:
+            self.shelf.show()
+        if self.panel and self.panel.tag == "shelf":
+            self.shelf.refresh()
+
+    def message(self, title, body):
+        self.present(
+            Panel(
+                title,
+                "message",
+                body=body or "No details available.",
+                footer=[("Esc", "back"), ("↑ ↓", "scroll")],
+            )
+        )
+
+    def confirm(self, title, callback, label):
+        def answer(value):
+            self.dismiss()
+            if value:
+                callback()
+
+        panel = Panel(
+            "Confirm",
+            "confirm",
+            answer,
+            [Choice("Cancel", False), Choice(label, True)],
+            footer=[("Enter", "choose"), ("Esc", "cancel")],
+        )
+        panel.message = title
+        self.present(panel)
+
+    def prompt(self, title, callback, value="", placeholder="", body=""):
+        def submit(text):
+            self.dismiss()
+            callback(text)
+
+        self.present(
+            Panel(
+                title,
+                "prompt",
+                submit,
+                field=Field(value),
+                prompt=True,
+                body=body,
+                placeholder=placeholder,
+                footer=[("Enter", "save"), ("Esc", "cancel")],
+            )
+        )
+
+    def status(self, item):
+        status = "reading" if item.status == "finished" else "finished"
+        self.db.set_status(item.id, status)
+        if self.reader and self.reader.item.id == item.id:
+            self.reader.item = self.db.get(item.id)
+            self.reader.dirty = True
+        self.say("Marked as " + status)
+
+    def preference(self, key, value, announce=True):
+        setattr(self.prefs, key, value)
+        self.db.set_setting(key, value)
+        if announce:
+            self.say(
+                f"{key.capitalize()}   {('on' if value else 'off') if isinstance(value, bool) else value}"
+            )
+
+    def settings(self, replace=False, index=0):
+        p = self.prefs
+        choices = [
+            ("theme", "Colors"),
+            ("width", "Column width"),
+            ("compact", "Compact paragraphs"),
+            ("spread", "Two columns at 100+ cells"),
+            ("footer", "Show progress"),
+            ("minutes", "Estimate time left"),
+            ("pace", "Reading speed · words/min"),
+            ("mouse", "Mouse & wheel"),
+            ("reset", "Restore defaults"),
+        ]
+
+        def option(key, label):
+            value = getattr(p, key, "")
+            if isinstance(value, bool):
+                value = "On" if value else "Off"
+            return Choice(label, key, right=str(value))
+
+        def change(key, step=1):
+            if not key:
+                return
+            if key == "reset":
+                for k, v in asdict(Preferences()).items():
+                    self.preference(k, v, False)
+            else:
+                value = getattr(p, key)
+                if key == "theme":
+                    themes = list(THEMES)
+                    value = themes[(themes.index(p.theme) + step) % len(themes)]
+                elif key == "width":
+                    value = min(120, max(30, p.width + step * 2))
+                elif key == "pace":
+                    value = min(900, max(60, p.pace + step * 20))
+                else:
+                    value = not value
+                self.preference(key, value, False)
+            self.settings(True, panel.index)
+
+        panel = Panel(
+            "Reading preferences",
+            "settings",
+            change,
+            [option(*entry) for entry in choices],
+            index=index,
+            footer=[("← →", "change"), ("Esc", "done")],
+        )
+        panel.actions = {
+            "left": lambda: change(panel.current(), -1),
+            "right": lambda: change(panel.current()),
+        }
+        self.present(panel, replace=replace)
+
+    def help(self, context):
+        entries = commands(context)
+        if context == "picture":
+            entries += [
+                c
+                for c in commands("reader")
+                if c.key in {"t", "g", "i", "tab", "q", "s", "b", "B", ","}
+            ]
+
+        def select(key):
+            if key:
+                self.dismiss()
+                self.key(key)
+
+        self.present(
+            Panel(
+                "Commands",
+                "commands",
+                select,
+                [Choice(c.label, c.key, right=c.display) for c in entries],
+                field=Field(),
+                placeholder="Type to find an action",
+                footer=[("Enter", "run"), ("↑ ↓", "select"), ("Esc", "back")],
+            )
+        )
+
+    def draw(self, w, h, plain=False):
+        out = Screen(w, h, self.prefs.theme, plain)
+        if w < 20 or h < 6:
+            out.centered(h // 2, "Enlarge terminal", "muted")
+        elif self.panel:
+            self.panel.draw(out)
+        elif self.reader:
+            try:
+                self.reader.draw(out)
+            except ERRORS as exc:
+                self.reader.picture = None
+                self.message("Cannot display page", str(exc))
+                out = Screen(w, h, self.prefs.theme, plain)
+                self.panel.draw(out)
+        if self.notify and w >= 20:
+            out.clear_row(h - 1)
+            out.centered(h - 1, self.notify, "accent")
+        return out
+
+    def handle(self, key, paste=""):
+        try:
+            self.key(key, paste)
+        except ERRORS as exc:
+            self.message("Cannot complete action", str(exc))
+        self.changed.set()
+
+    def key(self, key, paste=""):
+        self.last_input = time.monotonic()
+        self.notify = ""
+        if key in {"c-c", "c-q"}:
+            self.running = False
+        elif self.panel:
+            self.panel_key(key, paste)
+        elif self.reader:
+            self.reader_key(key)
+
+    def panel_key(self, key, paste):
+        p = self.panel
+        tag = p.tag
+        if tag == "loading":
+            if key == "escape":
+                self.dismiss()
+            elif key == "q":
+                self.running = False
+            return
+        if p.field is not None:
+            if key == "escape":
+                if tag in {"commands", "search", "prompt"}:
+                    self.dismiss()
+                else:
+                    p.field = None
+                    p.index = 0
+                    if tag == "shelf":
+                        self.shelf.query = ""
+                        self.shelf.refresh()
+                return
+            if key == "c-r" and tag == "search":
+                self.tools.pattern = not self.tools.pattern
+                self.tools.search_changed()
+                return
+            if key == "enter" and p.prompt:
+                p.choose(p.field.value)
+                return
+            if p.field.type(key, paste):
+                p.index = 0
+                if tag == "search":
+                    self.tools.search_changed()
+                elif tag == "shelf":
+                    self.shelf.refresh()
+                return
+        if key == "q" and tag == "shelf":
+            self.running = False
+        elif (
+            key == "escape" and tag == "shelf" and (self.shelf.query or self.shelf.filter != "all")
+        ):
+            self.shelf.filter = "all"
+            self.shelf.show()
+        elif key in {"escape", "q"} or key == "tab" and tag == "shelf":
+            self.dismiss()
+        elif key in p.actions:
+            p.actions[key]()
+        elif key in {"?", ":", "f1"} and tag in {"shelf", "files"}:
+            self.help(tag)
+        elif key in {"down", "j", "c-n"}:
+            p.move(1)
+        elif key in {"up", "k", "c-p"}:
+            p.move(-1)
+        elif key in {"pageup", "c-u"}:
+            p.move(-p.page_size)
+        elif key in {"pagedown", "c-d", " "}:
+            p.move(p.page_size)
+        elif key in {"home", "g"}:
+            p.index = 0
+        elif key in {"end", "G"}:
+            p.index = p.limit
+        elif key in {"enter", "right"}:
+            if p.choose and (p.current() is not None or tag in {"search", "shelf"}):
+                p.choose(p.current())
+            elif p.body:
+                self.dismiss()
+        elif key == "/" and tag not in {"message", "confirm", "settings"}:
+            p.field = Field()
+            p.index = 0
+            if tag == "shelf":
+                self.shelf.refresh()
+        elif key == "left":
+            self.dismiss()
+
+    def click(self, action):
+        if not action:
+            return
+        kind, value = action
+        if kind == "choice" and self.panel:
+            self.panel.index = value
+            self.key("enter")
+        elif kind == "key":
+            self.key(value)
+        elif kind == "link":
+            self.tools.follow(value)
+        elif kind == "hint":
+            mapping = {v: k for k, v in DISPLAY.items()} | {
+                "Ctrl+R": "c-r",
+                "↑ ↓": "down",
+                "← →": "right",
+            }
+            self.key(mapping.get(value, value))
+        self.changed.set()
+
+    def reader_key(self, key):
+        r, t = self.reader, self.tools
+        if r.select is not None:
+            if key in {"escape", "v", "q"}:
+                r.select = r.anchor = None
+            elif key in {"up", "k", "down", "j"}:
+                r.select = min(
+                    len(r.rows) - 1, max(0, r.select + (1 if key in {"down", "j"} else -1))
+                )
+            elif key == " ":
+                r.anchor = r.select if r.anchor is None else None
+            elif key == "enter":
+                t.annotate("highlight")
+            elif key == "a":
+                t.annotate("note")
+            elif key == "y":
+                encoded = base64.b64encode(r.quote()[1].encode()).decode()
+                self.output += "\033]52;c;" + encoded + "\a"
+                r.select = r.anchor = None
+                self.say("Sent selection to terminal clipboard")
+            return
+        if r.picture:
+            if key in {"escape", "p"}:
+                r.explicit_page = False
+                r.picture = None
+                return
+            if key in {"left", "right", "up", "down", "h", "j", "k", "l", "+", "=", "-", "0"}:
+                if key in {"left", "right", "h", "l"} and r.picture.zoom == 1 and not r.picture.key:
+                    self.turn(1 if key in {"right", "l"} else -1)
+                else:
+                    r.picture.adjust(key)
+                return
+            if r.picture.key and key in {" ", "backspace", "pagedown", "pageup"}:
+                r.picture = None
+                return
+        if key in {"?", ":", "f1"}:
+            self.help("picture" if r.picture else "reader")
+            return
+        key = next((c.key for c in commands("reader") if key in c.aliases), key)
+        if key == "q":
+            self.running = False
+        elif key == "tab":
+            self.shelf.show(focus=r.item.id)
+            if self.db.roots() and not self.shelf.pending:
+                self.shelf.scan(quiet=True)
+        elif key == "o":
+            self.shelf.browse()
+        elif key in {" ", "left"}:
+            self.turn(1 if key == " " else -1)
+        elif key in {"up", "down", "c-u", "c-d"}:
+            r.line(
+                (1 if key in {"down", "c-d"} else -1)
+                * (max(1, r.height // 2) if key.startswith("c-") else 1)
+            )
+        elif key == "home":
+            r.move_to(Position(), True)
+        elif key == "G":
+            r.end()
+        elif key in {"H", "L"}:
+            t.chapter(1 if key == "L" else -1)
+        elif key in {"u", "U"}:
+            if not r.jump_history(key == "u"):
+                self.say("No more jumps")
+        elif key == "t":
+            t.contents()
+        elif key == "g":
+            t.go()
+        elif key == "/":
+            t.search()
+        elif key in {"n", "N"}:
+            t.next_hit(1 if key == "n" else -1)
+        elif key == "enter":
+            t.links()
+        elif key == "p":
+            t.picture()
+        elif key == "O":
+            t.recognize()
+        elif key == "i":
+            t.info()
+        elif key == "v" and r.rows:
+            r.select = 0
+        elif key in {"a", "b"}:
+            t.annotate("note" if key == "a" else "bookmark")
+        elif key == "B":
+            t.marks()
+        elif key == "d":
+            t.lookup()
+        elif key == "F":
+            self.status(r.item)
+        elif key == "*":
+            self.db.set_favorite(r.item.id, not r.item.favorite)
+            r.item = self.db.get(r.item.id)
+            self.say("Added to favorites" if r.item.favorite else "Removed from favorites")
+        elif key in {"s", "m", "2"}:
+            name = {"s": "footer", "m": "minutes", "2": "spread"}[key]
+            self.preference(name, not getattr(self.prefs, name), key != "s")
+        elif key == "c":
+            themes = list(THEMES)
+            self.preference("theme", themes[(themes.index(self.prefs.theme) + 1) % len(themes)])
+        elif key in {"+", "-"}:
+            self.preference(
+                "width", min(120, max(30, self.prefs.width + (2 if key == "+" else -2)))
+            )
+        elif key == ",":
+            self.settings()
+        elif key == "A" and not r.picture:
+            r.automatic = not r.automatic
+            r.next_step = time.monotonic() + 1.5
+            self.say(f"Scrolling at {self.prefs.pace} wpm   A pauses" if r.automatic else "Paused")
+
+    def turn(self, direction):
+        if not self.reader.turn(direction):
+            if direction > 0:
+                self.shelf.completed()
+            else:
+                self.say("Beginning of book")

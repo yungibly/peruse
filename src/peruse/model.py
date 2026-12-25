@@ -1,4 +1,5 @@
 """Common, UI-independent vocabulary for book importers and the reader."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence

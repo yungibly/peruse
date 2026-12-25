@@ -1,0 +1,401 @@
+"""Exercise actual SQLite databases in temporary homes with a tiny fake importer."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+
+import pytest
+
+from peruse import library
+from peruse.library import Library, Progress, Scan
+from peruse.model import Block, Book, BookError, Metadata, Position, Section
+
+
+@pytest.fixture
+def imports(monkeypatch):
+    calls = []
+
+    def metadata(path):
+        calls.append(path)
+        title = path.read_text()
+        if not title:
+            raise BookError("Empty book")
+        return Metadata(title, "M. Reader")
+
+    monkeypatch.setattr(library, "_supported", lambda p: p.suffix.lower() == ".txt")
+    monkeypatch.setattr(library, "_metadata", metadata)
+    return calls
+
+
+@pytest.fixture
+def shelf(tmp_path, imports):
+    with Library(tmp_path / "peruse") as lib:
+        yield lib
+
+
+def book(path: Path, text: str = "A book") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def test_storage_location(tmp_path, monkeypatch):
+    monkeypatch.delenv("PERUSE_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", "relative/path")
+    with Library() as default:
+        assert default.home == tmp_path / ".local/share/peruse"
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "custom"))
+    with Library() as xdg:
+        assert xdg.home == tmp_path / "custom/peruse"
+    monkeypatch.setenv("PERUSE_HOME", "~/mine")
+    with Library() as overridden:
+        assert overridden.home == tmp_path / "mine"
+        assert (overridden.home / "library.sqlite3").is_file()
+
+
+def test_resume_persistence_and_completion(tmp_path, imports):
+    path = book(tmp_path / "read.txt")
+    pos = Position(10, 20, 30)
+    with Library(tmp_path) as lib:
+        item = lib.add(path)
+        assert item.status == "new"
+        assert lib.recent() is None
+        lib.mark_opened(item.id)
+        assert lib.recent().status == "reading"
+        lib.save(item.id, pos, 0.6, 5)
+        lib.save(item.id, pos, 0.6, 2.5)
+        lib.set_favorite(item.id, True)
+        lib.set_setting("appearance", {"width": 72, "dark": False})
+        lib.set_setting("zero", 0)
+    with Library(tmp_path) as lib:
+        assert lib.setting("appearance") == {"width": 72, "dark": False}
+        assert lib.setting("zero", 10) == 0
+        assert lib.setting("absent", 12) == 12
+        saved = lib.find(path)
+        assert saved == lib.recent()
+        assert saved.favorite and saved.progress == 0.6 and saved.seconds == 7.5
+        assert saved.pos == pos and saved.opened > 0
+        lib.save(saved.id, pos, 1)
+        assert lib.get(item.id).status == "finished"
+        lib.mark_opened(item.id)
+        lib.save(item.id, Position(1), 0.2, -1)
+        completed = lib.recent()
+        assert completed.status == "finished" and completed.progress == 1
+        assert completed.pos == Position(1)
+        lib.set_status(item.id, "reading")
+        assert lib.get(item.id).progress == 0.2
+        lib.save(item.id, pos, 0.4)
+        assert lib.get(item.id).progress == 0.4
+        lib.set_status(item.id, "new")
+        reset = lib.get(item.id)
+        assert reset.pos == Position() and reset.progress == 0 and reset.seconds == 7.5
+        assert lib.recent() is None
+        assert imports == [path]
+
+
+def test_multifield_search_and_sort(shelf, tmp_path):
+    later = shelf.add(
+        book(tmp_path / "north" / "blue.txt"),
+        Metadata("A tale 10", "Zoë García", series="Voyages", number="10"),
+    )
+    first = shelf.add(
+        book(tmp_path / "red.txt"),
+        Metadata("A tale 2", "Bücher", series="Voyages", number="2"),
+    )
+    lone = shelf.add(book(tmp_path / "silent.txt"), Metadata("100%"))
+    shelf.set_status(first.id, "finished")
+    shelf.set_favorite(first.id, True)
+    shelf.save(later.id, Position(), 0.7)
+
+    def ids(**kw):
+        return [i.id for i in shelf.items(**kw)]
+
+    assert ids(query="Garcia north VOYages tale Zoë") == [later.id]
+    assert ids(query="BÜCHER") == [first.id]
+    assert ids(query="%") == [lone.id]
+    assert ids(query="' OR 1=1") == []
+    assert ids(sort="title") == [lone.id, first.id, later.id]
+    assert ids(sort="series") == ids(sort="author") == [first.id, later.id, lone.id]
+    assert ids(sort="progress") == [first.id, later.id, lone.id]
+    assert ids(sort="recent")[0] == later.id
+    assert ids(sort="added") == [lone.id, first.id, later.id]
+    assert ids(filter="favorites") == ids(filter="finished") == [first.id]
+    assert ids(filter="reading") == [later.id]
+    assert ids(filter="new") == [lone.id]
+    with pytest.raises(ValueError):
+        shelf.items(filter="invalid")
+
+
+def test_incremental_scan_and_corrupt_book(shelf, tmp_path, imports):
+    folder = tmp_path / "folder"
+    one = book(folder / "chapter.txt", "Original")
+    two = book(folder / "nested" / "second.TXT", "Second")
+    other = book(tmp_path / "standalone.txt", "Loose")
+    book(folder / "junk.xml")
+    assert shelf.scan([folder, one, other]) == Scan(added=3)
+    assert shelf.roots() == [folder]
+    assert shelf.scan() == Scan()
+    assert imports == [one, two, other]
+    one.write_text("A revised title")
+    other.write_text("A revised loose title")
+    book(folder / "nested" / "bad.txt", "")
+    book(folder / "nested" / "new.txt", "New")
+    report = shelf.scan()
+    assert report.added == 1 and report.updated == 2
+    assert len(report.errors) == 1 and "bad.txt" in report.errors[0]
+    assert imports.count(two) == 1
+    assert shelf.find(one).meta.title == "A revised title"
+    assert shelf.items("original") == []
+
+
+def test_scan_skips_artwork_but_explicit_imports_work(tmp_path, monkeypatch):
+    from peruse.formats.doc_images import IMAGES
+
+    folder = tmp_path / "collection"
+    book(folder / "reading.md")
+    book(folder / "comic.cbz")
+    for ext in IMAGES | {".svg"}:
+        book(folder / "art" / ("COVER" + ext.upper()))
+    monkeypatch.setattr(library, "_metadata", lambda path: Metadata(path.stem))
+    with Library(tmp_path) as lib:
+        assert lib.scan([folder]) == Scan(added=2)
+        assert {i.path.suffix for i in lib.items()} == {".md", ".cbz"}
+        assert lib.scan([folder / "art/COVER.SVG"]) == Scan(added=1)
+        image = lib.add(folder / "art/COVER.JPG")
+        assert lib.scan() == Scan() and len(lib.items()) == 4
+        assert lib.get(image.id) == image
+
+
+def test_move_and_distinct_copies_keep_history(shelf, tmp_path):
+    folder = tmp_path / "collection"
+    original = book(folder / "old.txt")
+    assert shelf.scan([folder]) == Scan(added=1)
+    item = shelf.find(original)
+    shelf.save(item.id, Position(4, 3, 2), 0.4, 60)
+    shelf.set_favorite(item.id, True)
+    mark = shelf.annotate(item.id, "bookmark", Position(4))
+    copy = book(folder / "duplicate.txt")
+    assert shelf.scan() == Scan(added=1)
+    assert shelf.find(copy).id != item.id
+    renamed = original.rename(folder / "renamed.txt")
+    assert shelf.scan() == Scan(moved=1)
+    found = shelf.find(renamed)
+    assert shelf.find(original) is None
+    assert found.id == item.id and found.added == item.added
+    assert found.pos == Position(4, 3, 2) and found.seconds == 60
+    assert found.favorite and shelf.annotations(found.id) == [mark]
+    dest = renamed.rename(tmp_path / "elsewhere.txt")
+    assert shelf.scan().missing == 1
+    assert shelf.items(filter="missing")[0].id == item.id
+    assert not shelf.add(dest).missing
+    assert shelf.find(dest).id == item.id
+    assert shelf.items("renamed") == []
+
+
+def test_missing_reappearance_and_prune(shelf, tmp_path):
+    old = shelf.add(book(tmp_path / "old.txt", "old"))
+    new = shelf.add(book(tmp_path / "new.txt", "new"))
+    shelf.mark_opened(old.id)
+    shelf.mark_opened(new.id)
+    shelf.annotate(new.id, "note", Position(2), note="Don't lose me")
+    assert shelf.recent() == shelf.get(new.id)
+    moved = new.path.rename(tmp_path / "away")
+    assert shelf.recent() == shelf.get(old.id)
+    assert shelf.scan() == Scan(missing=1)
+    moved.rename(new.path)
+    assert shelf.prune() == 0
+    assert shelf.annotations(new.id)[0].note == "Don't lose me"
+    new.path.rename(moved)
+    assert shelf.prune() == 1
+    assert shelf.get(new.id) is None and not shelf.annotations()
+    assert old.path.is_file() and moved.is_file()
+
+
+def test_remove_and_untrack_leave_files_intact(shelf, tmp_path):
+    folder = tmp_path / "folder"
+    path = book(folder / "book.txt")
+    shelf.scan([folder])
+    item = shelf.find(path)
+    shelf.remove(item.id)
+    assert shelf.scan() == Scan() and not shelf.items()
+    assert path.read_text() == "A book"
+    restored = shelf.add(path)
+    assert restored.id != item.id
+    assert shelf.scan() == Scan() and shelf.items() == [restored]
+    shelf.untrack(folder)
+    book(folder / "another.txt")
+    assert shelf.roots() == []
+    assert shelf.scan() == Scan() and shelf.items() == [restored]
+
+
+def test_symlink_import_and_remove_respect_the_original(shelf, tmp_path):
+    actual = book(tmp_path / "outside.txt")
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    link = folder / "alias.txt"
+    try:
+        link.symlink_to(actual)
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    assert shelf.scan([folder, actual]) == Scan(added=1)
+    assert shelf.find(link) == shelf.find(actual)
+    shelf.remove(shelf.find(link).id)
+    assert shelf.scan() == Scan() and not shelf.items()
+    assert link.is_symlink() and actual.read_text() == "A book"
+    assert shelf.scan([link]) == Scan(added=1)
+
+
+def test_prune_keeps_files_during_permission_errors(shelf, tmp_path, monkeypatch):
+    item = shelf.add(book(tmp_path / "private.txt"))
+    original_stat = Path.stat
+
+    def blocked(path, *args, **kwargs):
+        if path == item.path:
+            raise PermissionError
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", blocked)
+    assert shelf.prune() == 0
+    assert shelf.get(item.id) == item
+
+
+def test_annotation_order_edit_export_and_delete(shelf, tmp_path):
+    first = shelf.add(book(tmp_path / "one.txt", "First"))
+    second = shelf.add(book(tmp_path / "two.txt", "Second"))
+    end = shelf.annotate(first.id, "note", Position(1), note="End", chapter="Epilogue")
+    mark = shelf.annotate(first.id, "bookmark", Position())
+    quote = shelf.annotate(
+        first.id, "highlight", Position(0, 7, 3), "Some *text*\n<script>", "Brief"
+    )
+    shelf.annotate(second.id, "note", Position(), note="Second note")
+    assert shelf.annotations(first.id) == [mark, quote, end]
+    shelf.edit_annotation(quote.id, "A new insight")
+    shelf.delete_annotation(mark.id)
+    result = shelf.export(first.id)
+    assert result.startswith("# First\n") and "*M. Reader*" in result
+    assert "> Some \\*text\\*\n> \\<script\\>" in result
+    assert "A new insight" in result and "Brief" not in result
+    assert "Section 1, block 8, character 4" in result
+    assert "Second note" not in result and "Bookmark" not in result
+    assert result.index("Highlight") < result.index("## Epilogue")
+    assert "Second note" in shelf.export()
+    shelf.remove(first.id)
+    assert not shelf.annotations(first.id) and len(shelf.annotations()) == 1
+
+
+def test_export_groups_each_chapter_in_single_section(shelf, tmp_path):
+    item = shelf.add(book(tmp_path / "book.txt"))
+    for i, chapter in enumerate(("One", "One", "Two", "Two")):
+        shelf.annotate(item.id, "note", Position(0, i), chapter=chapter, note=f"line {i}")
+    shelf.annotate(item.id, "note", Position(1), chapter="Two", note="another section")
+    result = shelf.export(item.id)
+    assert result.count("## One") == 1 and result.count("## Two") == 2
+    assert result.index("line 1") < result.index("## Two") < result.index("line 2")
+    assert result.index("line 3") < result.rindex("## Two") < result.index("another section")
+
+
+def test_scan_can_read_metadata_while_the_ui_saves(shelf, tmp_path, monkeypatch):
+    item = shelf.add(book(tmp_path / "one.txt"))
+    item.path.write_text("Revised title")
+    started, resume = Event(), Event()
+
+    def slow_import(path):
+        started.set()
+        assert resume.wait(5)
+        return Metadata(path.read_text())
+
+    monkeypatch.setattr(library, "_metadata", slow_import)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        scan = pool.submit(shelf.scan)
+        try:
+            assert started.wait(5)
+            shelf.save(item.id, Position(3), 0.72, 42)
+            assert shelf.items()[0].progress == 0.72
+            note = shelf.annotate(item.id, "note", Position(3), note="Concurrent note")
+        finally:
+            resume.set()
+        assert scan.result() == Scan(updated=1)
+    refreshed = shelf.get(item.id)
+    assert refreshed.meta.title == "Revised title"
+    assert refreshed.pos == Position(3) and refreshed.seconds == 42
+    assert shelf.annotations(item.id) == [note]
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_cancel_active_scan_keeps_imports_and_can_resume(shelf, tmp_path, monkeypatch, close):
+    folder = tmp_path / "collection"
+    first = book(folder / "a.txt", "Already done")
+    second = book(folder / "b.txt", "In progress")
+    started, resume = Event(), Event()
+
+    def slow_import(path):
+        if path == second:
+            started.set()
+            assert resume.wait(5)
+        return Metadata(path.read_text())
+
+    monkeypatch.setattr(library, "_metadata", slow_import)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        scan = pool.submit(shelf.scan, [folder])
+        try:
+            assert started.wait(5)
+            if close:
+                shelf.close()
+            else:
+                shelf.cancel_scan()
+        finally:
+            resume.set()
+        assert scan.result() == Scan(added=1, cancelled=True)
+    with Library(shelf.home) as reopened:
+        lib = reopened if close else shelf
+        assert [i.path for i in lib.items()] == [first]
+        assert lib.scan() == Scan(added=1)
+        assert lib.find(second).meta.title == "In progress"
+
+
+def test_detect_changed_file_during_import(shelf, tmp_path, monkeypatch):
+    path = book(tmp_path / "moving.txt")
+
+    def changed(source):
+        source.write_text("Changed while reading")
+        return Metadata("Old title")
+
+    monkeypatch.setattr(library, "_metadata", changed)
+    result = shelf.scan([path])
+    assert result.added == 0 and "changed during import" in result.errors[0]
+    assert shelf.find(path) is None
+
+
+def test_character_weighted_progress_roundtrips():
+    sections = [
+        Section("Short", [Block("🙂ab")]),
+        Section("Empty", []),
+        Section("Long", [Block("q" * 90), Block("tail")]),
+    ]
+    index = Progress(Book(Metadata("Book"), sections))
+    assert index.fraction(Position(2)) == pytest.approx(0.05)
+    for offset in range(101):
+        pos = index.position(offset / 100)
+        assert index.fraction(pos) == pytest.approx(offset / 100)
+    assert index.position(-1) == Position()
+    assert index.position(5) == Position(2, 1, 4)
+    assert index.fraction(Position(99, 99, 99)) == 1
+
+
+def test_lazy_page_progress_does_not_load_pages():
+    class LazyPages:
+        def __len__(self):
+            return 501
+
+        def __getitem__(self, page):
+            pytest.fail(f"Progress must not extract page {page}")
+
+    index = Progress(Book(Metadata("Comic"), LazyPages()))
+    assert index.position(0.2) == Position(100)
+    assert index.fraction(Position(250)) == 0.5
+    assert index.position(1) == Position(500)
+    single = Progress(Book(Metadata("Single"), [Section("Blank", [])]))
+    assert single.position(1) == Position() and single.fraction(Position()) == 0

@@ -1,0 +1,294 @@
+"""Tiny local documents exercise both text and pixel representations."""
+from __future__ import annotations
+
+import io
+import shutil
+import struct
+import tarfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from zipfile import ZipFile
+
+import pymupdf
+import pytest
+from PIL import Image
+
+from peruse.formats import documents, metadata, open_book, supported
+from peruse.model import BookError, Entry, Metadata, Position
+
+
+def _image(color="red", fmt="PNG"):
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 32), color).save(buf, fmt)
+    return buf.getvalue()
+
+
+def _pdf(path: Path, count=5):
+    with pymupdf.open() as doc:
+        doc.set_metadata({"title": "A Year in the Mountains", "author": "Ema Brown"})
+        for i in range(count):
+            page = doc.new_page(width=400, height=600)
+            if i == count - 1:
+                page.insert_image(page.rect, stream=_image())
+                continue
+            page.insert_text((30, 25), f"Mountain Tales   •   {i+1}")
+            page.insert_text((30, 96), "Walk the pass", fontsize=20, fontname="hebo")
+            page.insert_text((30, 150), "In the moun-\ntains, it was already spring.", fontname="heit")
+            page.insert_text((30, 220), "Turn the page")
+            page.insert_text((198, 588), str(i + 1))
+        doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(30,205,106,225),
+                            "page":1, "to":pymupdf.Point(0,0)})
+        doc.set_toc([[1, "Part I", 1], [2, "The forest", 2]])
+        doc.save(path)
+
+
+def test_pdf_text_toc_links_and_lazy_original_pages(tmp_path, monkeypatch):
+    path = tmp_path / "record.PDF"
+    _pdf(path)
+    assert metadata(path) == Metadata("A Year in the Mountains", "Ema Brown")
+    calls = []
+    original = pymupdf.Page.get_text
+
+    def text(page, *args, **kwargs):
+        calls.append(page.number)
+        return original(page, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", text)
+    book = open_book(path)
+    try:
+        assert len(book.sections) == 5 and not calls
+        assert book.toc == [Entry("Part I", Position()), Entry("The forest", Position(1), 1)]
+        one = book.sections[0]
+        assert one.title == "Part I"
+        assert [b.text for b in one.blocks] == [
+            "Walk the pass", "In the mountains, it was already spring.", "Turn the page"]
+        assert one.blocks[0].kind == "h1"
+        assert one.blocks[0].spans[0].style == "bold"
+        assert all(s.style == "italic" and s.end <= len(one.blocks[1].text)
+                   for s in one.blocks[1].spans)
+        assert book.targets[one.blocks[-1].spans[-1].href] == Position(1)
+        calls.clear()
+        assert book.sections[:1] == [one] and not calls
+        assert book.sections[-1].blocks[0].kind == "image"
+        scan = book.page(4, 240)
+        assert scan.size == (240, 360) and scan.getpixel((120, 180)) == (255, 0, 0)
+        assert book.page(0, 160).size == (160, 240)
+        with pytest.raises(IndexError):
+            _ = book.sections[5]
+        with pytest.raises(IndexError):
+            _ = book.sections[-6]
+    finally:
+        book.close()
+        book.close()
+
+
+def test_pdf_open_scan_and_search_can_interleave(tmp_path):
+    path = tmp_path / "parallel.pdf"
+    _pdf(path, 12)
+    book = open_book(path)
+    try:
+        def task(n):
+            if n % 3 == 0:
+                return metadata(path).title == book.meta.title
+            if n % 3 == 1:
+                return book.page(n % 11, 200).width == 200
+            return book.sections[n % 11].blocks[0].text == "Walk the pass"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert all(pool.map(task, range(36)))
+    finally:
+        book.close()
+
+
+def test_two_column_pdf_and_preserved_code(tmp_path):
+    path = tmp_path / "layout.pdf"
+    with pymupdf.open() as d:
+        p = d.new_page(width=400, height=600)
+        for row in range(3):
+            for x, column in ((50, "Left"), (230, "Right")):
+                p.insert_text((x, 100+row*50), column + str(row))
+        p.insert_text((40,400), "    if done:\n        return 1", fontname="cour")
+        d.save(path)
+    book = open_book(path)
+    try:
+        assert [block.text for block in book.sections[0].blocks] == [
+            "Left0", "Left1", "Left2", "    if done:\n        return 1", "Right0", "Right1", "Right2"
+        ]
+        assert book.sections[0].blocks[3].kind == "pre"
+    finally:
+        book.close()
+
+
+def test_encrypted_and_broken_pdf_are_actionable(tmp_path):
+    path = tmp_path / "locked.pdf"
+    with pymupdf.open() as d:
+        d.new_page()
+        d.save(path, user_pw="reader", owner_pw="owner", encryption=pymupdf.PDF_ENCRYPT_AES_256)
+    with pytest.raises(BookError, match="encrypted"):
+        open_book(path)
+    path.write_bytes(b"")
+    assert metadata(path).title == "locked"
+    with pytest.raises(BookError):
+        open_book(path)
+
+
+def test_xps_and_svg_vector_pages(tmp_path):
+    svg = tmp_path / "cover.svg"
+    svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">'
+                   '<rect width="100" height="50" fill="red"/></svg>')
+    xps = tmp_path / "spread.xps"
+    with ZipFile(xps, "w") as z:
+        z.writestr("[Content_Types].xml", """<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+        <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+        <Default Extension="fdseq" ContentType="application/vnd.ms-package.xps-fixeddocumentsequence+xml"/>
+        <Default Extension="fdoc" ContentType="application/vnd.ms-package.xps-fixeddocument+xml"/>
+        <Default Extension="fpage" ContentType="application/vnd.ms-package.xps-fixedpage+xml"/></Types>""")
+        z.writestr("_rels/.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.microsoft.com/xps/2005/06/fixedrepresentation" Target="/doc.fdseq"/>
+        </Relationships>""")
+        z.writestr("doc.fdseq", """<FixedDocumentSequence xmlns="http://schemas.microsoft.com/xps/2005/06">
+        <DocumentReference Source="/one.fdoc"/></FixedDocumentSequence>""")
+        z.writestr("one.fdoc", """<FixedDocument xmlns="http://schemas.microsoft.com/xps/2005/06">
+        <PageContent Source="/page.fpage"/></FixedDocument>""")
+        z.writestr("page.fpage", """<FixedPage xmlns="http://schemas.microsoft.com/xps/2005/06"
+        Width="100" Height="50" xml:lang="en-US">
+        <Path Fill="#ff0000" Data="M 0,0 L 100,0 100,50 0,50 Z" /></FixedPage>""")
+    for path in (xps, svg):
+        book = open_book(path)
+        try:
+            image = book.page(0, 200)
+            assert image.size == (200, 100) and image.getpixel((100,50)) == (255,0,0)
+            assert book.sections[0].blocks[0].kind == "image"
+        finally:
+            book.close()
+
+
+@pytest.mark.parametrize("ext", [".cbz", ".cbt", ".cb7"])
+def test_natural_sort_metadata_and_lazy_comic_decoding(tmp_path, ext):
+    path = tmp_path / ("volume" + ext)
+    content = {
+        "issue/p10.PNG": _image("blue"),
+        "issue/p2.png": _image("red"),
+        "__MACOSX/._cover.png": _image(),
+        ".thumb.png": _image(),
+        "ComicInfo.xml": b"""<ComicInfo><Series>Super Cat</Series><Number>7</Number>
+        <Writer>A Kitty</Writer><Pages><Page Image="1" Bookmark="Interlude"/></Pages></ComicInfo>""",
+    }
+    if ext == ".cbz":
+        with ZipFile(path, "w") as archive:
+            for key, data in content.items():
+                archive.writestr(key, data)
+    elif ext == ".cbt":
+        with tarfile.open(path, "w:") as archive:
+            for key, data in content.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+    else:
+        try:
+            import libarchive
+        except (ImportError, OSError, TypeError):
+            pytest.skip("Optional libarchive unavailable")
+        with libarchive.file_writer(str(path), "7zip") as archive:
+            for key, data in content.items():
+                archive.add_file_from_memory(key, len(data), data)
+    book = open_book(path)
+    try:
+        assert len(book.sections) == 2
+        assert (book.meta.title, book.meta.author) == ("Super Cat #7", "A Kitty")
+        if ext == ".cbz":
+            assert metadata(path) == book.meta
+        assert book.toc == [Entry("Interlude", Position(1))]
+        assert book.sections[1].title == "Interlude"
+        assert book.page(0, 32).getpixel((0,0)) == (255,0,0)
+        assert book.image(book.sections[1].blocks[0].image).getpixel((0,0)) == (0,0,255)
+    finally:
+        book.close()
+
+
+def test_bad_comic_page_only_fails_when_requested(tmp_path):
+    path = tmp_path / "bad.cbz"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("page-2.png", b"broken")
+        archive.writestr("page-1.png", _image())
+    book = open_book(path)
+    try:
+        assert book.page(0, 32).size == (32,16)
+        with pytest.raises(BookError):
+            book.page(1, 32)
+    finally:
+        book.close()
+    with ZipFile(path, "w") as archive:
+        archive.writestr("readme.txt", b"empty")
+    with pytest.raises(BookError, match="no readable pages"):
+        open_book(path)
+
+
+def test_tiff_pages_and_transparent_png(tmp_path):
+    tiff = tmp_path / "spread.TIFF"
+    Image.new("RGB", (40,60), "red").save(tiff, save_all=True, append_images=[
+        Image.new("RGB", (40,60), "blue")])
+    book = open_book(tiff)
+    assert len(book.sections) == 2
+    assert book.page(1, 20).getpixel((0,0)) == (0,0,255)
+    assert book.page(0, 20).getpixel((0,0)) == (255,0,0)
+    book.close()
+    png = tmp_path / "drawing.png"
+    Image.new("RGBA", (40,60), (0,0,255,0)).save(png)
+    book = open_book(png)
+    assert book.image("0").getpixel((0,0)) == (255,255,255)
+    book.close()
+
+
+def _palm(path, kind, encrypted=False):
+    body = b"<html><body><h1>Heading</h1><p>Short tale</p></body></html>"
+    header = b"Palm title".ljust(60,b"\0") + kind + bytes(8) + struct.pack(">H", 2)
+    record = struct.pack(">HHIHHHH", 1, 0, len(body), 1, 4096, int(encrypted), 0)
+    if kind == b"BOOKMOBI":
+        record += b"MOBI"+struct.pack(">IIIII", 232, 2, 65001, 289, 6)+bytes(208)
+        record += b"EXTH"+struct.pack(">IIII", 24, 1, 100, 12)+b"Jane"
+    directory = struct.pack(">IIIIH", 96, 1, 96+len(record), 2, 0)
+    path.write_bytes(header+directory+record+body)
+
+
+@pytest.mark.parametrize("ext", [".pdb", ".mobi", ".prc", ".azw"])
+def test_palmdoc_and_mobi(tmp_path, ext):
+    path = tmp_path / ("tale" + ext)
+    _palm(path, b"TEXtREAd" if ext == ".pdb" else b"BOOKMOBI")
+    book = open_book(path)
+    try:
+        assert book.meta == metadata(path)
+        assert book.meta.title == "Palm title"
+        if ext != ".pdb":
+            assert book.meta.author == "Jane"
+        assert book.sections[0].blocks[-1].text == "Short tale"
+        assert book.page(0, 200).width == 200
+    finally:
+        book.close()
+
+
+def test_encrypted_kindle_is_not_converted(tmp_path):
+    path = tmp_path / "tale.azw3"
+    _palm(path, b"BOOKMOBI", encrypted=True)
+    with pytest.raises(BookError, match="DRM-free"):
+        open_book(path)
+
+
+def test_optional_format_explains_missing_tool_without_running_at_scan(tmp_path, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    for ext, tool in [(".lit", "Calibre"), (".doc","antiword"), (".rst","pandoc"),
+                      (".djvu","DjVuLibre")]:
+        path = tmp_path / ("book" + ext)
+        path.write_bytes(b"")
+        assert supported(path) and documents.metadata(path) == Metadata("book")
+        with pytest.raises(BookError, match=tool):
+            open_book(path)
+
+
+@pytest.mark.skipif(not shutil.which("pandoc"), reason="Optional Pandoc absent")
+def test_pandoc_sandboxed_local_markup(tmp_path):
+    path = tmp_path / "A story.org"
+    path.write_text("* Hello\n*Bold*.", encoding="utf-8")
+    book = open_book(path)
+    assert book.toc[0].title == "Hello"
+    assert book.sections[0].blocks[1].spans[0].style == "bold"
