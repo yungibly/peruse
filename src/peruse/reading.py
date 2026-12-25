@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 
 import regex
@@ -35,6 +35,7 @@ class Link:
     label: str
     href: str
     image: bool = False
+    source: Position | None = field(default=None, compare=False)
 
 
 @dataclass
@@ -70,6 +71,7 @@ class Preferences:
 
 class Reading:
     def __init__(self, book: Book, item: Item, prefs: Preferences, marks: list[Annotation]):
+        self.modified: int | None = None
         self.book, self.item, self.prefs = book, item, prefs
         self.progress = Progress(book)
         self.layout = Layout(book, prefs.width, prefs.compact)
@@ -658,7 +660,8 @@ class Reading:
                 continue  # Keep bracketed references like [1] at the baseline.
             link = None
             if span.href:
-                link = Link(block.text[span.start : span.end] or "Link", span.href)
+                source = Position(pos.section, pos.block, span.start)
+                link = Link(block.text[span.start : span.end] or "Link", span.href, source=source)
                 if link not in self.links:
                     self.links.append(link)
             ranges.append((span.start, span.end, span.style, link))

@@ -11,12 +11,13 @@ from pathlib import Path
 
 from . import formats
 from .commands import DISPLAY, Command, commands
+from .layout import cells, clean, cut
 from .library import Library
 from .model import BookError, Position
-from .panels import Choice, Field, Panel, reading_panel
+from .panels import Choice, Field, Panel, hints, reading_panel
 from .reading import Preferences, Reading
 from .readtools import ReadTools
-from .screen import THEMES, Screen
+from .screen import THEMES, Screen, color_depth
 from .shelf import Shelf, as_choice
 
 ERRORS = (OSError, BookError, ValueError, sqlite3.Error)
@@ -34,6 +35,7 @@ class App:
         self.tools = ReadTools(self)
         self.running = True
         self.notify = ""
+        self.tips = []
         self.expiry = 0.0
         self.jobs: set[asyncio.Task] = set()
         self.retired = []
@@ -64,15 +66,27 @@ class App:
             self.shelf.show(query)
             if paths:
                 self.shelf.scan(paths)
-            elif self.db.roots():
+            elif self.db.has_sources():
                 self.shelf.scan(quiet=True)
 
     def open(self, path: Path, position: Position | None = None, *, reload=False):
-        if self.reader and not reload and self.reader.item.path == path.resolve():
+        # A rescan can move the current book and put a different title at
+        # the cached path. Reuse only the same, unchanged library entry.
+        if (
+            self.reader
+            and not reload
+            and self.reader.item.path == path.resolve()
+            and (item := self.db.resolve(self.reader.item.id))
+            and not item.missing
+            and item.path == path.resolve()
+            and item.meta == self.reader.book.meta
+            and self.reader.modified == path.stat().st_mtime_ns
+        ):
             if position is not None:
                 self.reader.move_to(position, True)
             self.panel = None
-            self.db.mark_opened(self.reader.item.id)
+            self.db.mark_opened(item.id)
+            self.reader.item = item
             return
         self.save()
         self.loading += 1
@@ -81,10 +95,12 @@ class App:
         self.present(waiting)
 
         def load():
+            modified = path.stat().st_mtime_ns
             book = formats.open_book(path)
             try:
                 item = self.db.add(path, book.meta)
                 reader = Reading(book, item, self.prefs, self.db.annotations(item.id))
+                reader.modified = modified
                 if position is not None:
                     reader.move_to(position)
                 return reader
@@ -114,8 +130,10 @@ class App:
             if reader.pos != reader.item.pos:
                 reader.dirty = True
             if self.prefs.footer and not self.db.setting("introduced", False):
-                intro = "Home front matter" if fresh and reader.book.start else "Tab library"
-                self.say(f"Space next   {intro}   ? controls   q quit", 5)
+                intro = (
+                    ("Home", "front matter") if fresh and reader.book.start else ("Tab", "library")
+                )
+                self.suggest([("Space", "next"), intro, ("?", "controls"), ("q", "quit")], 5)
                 self.db.set_setting("introduced", True)
             elif (
                 self.prefs.footer
@@ -123,7 +141,9 @@ class App:
                 and reader.book.start
                 and reader.pos == reader.book.start
             ):
-                self.say("Home front matter   J start of text   t contents", 4)
+                self.suggest(
+                    [("Home", "front matter"), ("J", "start of text"), ("t", "contents")], 4
+                )
 
         self.run_task(run())
 
@@ -172,7 +192,7 @@ class App:
                     r.automatic = False
                     self.say("End of book")
                 elif r.rows:
-                    words = len(r.rows[0].text.split())
+                    words = r.reading_units(r.rows[0].text)
                     r.line(1)
                     r.next_step = now + max(0.45, 60 * words / self.prefs.pace)
                 self.changed.set()
@@ -180,8 +200,13 @@ class App:
                 self.save()
 
     def say(self, text, seconds=2.8):
+        self.tips = []
         self.notify, self.expiry = text, time.monotonic() + seconds
         self.changed.set()
+
+    def suggest(self, pairs, seconds=2.8):
+        self.say("   ".join(f"{key} {name}" for key, name in pairs), seconds)
+        self.tips = pairs
 
     def present(self, panel, *, root=False, replace=False):
         if self.reader:
@@ -283,23 +308,38 @@ class App:
 
         def option(key, label):
             value = getattr(p, key, "")
+            if key == "theme" and color_depth() <= 16:
+                value = "Terminal" if color_depth() else "Monochrome"
             if key == "minutes" and p.minutes:
                 value = "Chapter" if p.chapter_time else "Book"
             if isinstance(value, bool):
                 value = "On" if value else "Off"
             return Choice(label, key, right=str(value))
 
-        def change(key, step=1):
+        def restore():
+            for k, v in asdict(Preferences()).items():
+                self.preference(k, v, False)
+            self.settings(True, 0)
+            self.say("Reading defaults restored")
+
+        def change(key, step=None):
             if not key:
                 return
+            if key == "theme" and color_depth() <= 16:
+                self.say("Themes need 256 colors" if color_depth() else "Color is disabled")
+                return
+            if key == "reset":
+                if step is None:
+                    self.confirm("Restore all reading preferences?", restore, "Restore defaults")
+                else:
+                    self.say("Press Enter to restore defaults")
+                return
+            step = step or 1
             if key == "minutes":
                 current = 1 + int(p.chapter_time) if p.minutes else 0
                 mode = (current + step) % 3
                 self.preference("minutes", mode != 0, False)
                 self.preference("chapter_time", mode == 2, False)
-            elif key == "reset":
-                for k, v in asdict(Preferences()).items():
-                    self.preference(k, v, False)
             else:
                 value = getattr(p, key)
                 if key in {"theme", "illustrations"}:
@@ -324,7 +364,7 @@ class App:
         )
         panel.actions = {
             "left": lambda: change(panel.current(), -1),
-            "right": lambda: change(panel.current()),
+            "right": lambda: change(panel.current(), 1),
         }
         self.present(panel, replace=replace)
 
@@ -393,6 +433,8 @@ class App:
         elif self.reader:
             try:
                 self.reader.draw(out)
+                if self.panel and self.panel.tag == "selection" and self.reader.select is None:
+                    self.dismiss()
                 if self.panel:
                     reading_panel(out, self.panel, self.prefs.width)
             except ERRORS as exc:
@@ -400,9 +442,21 @@ class App:
                 self.message("Cannot display page", str(exc))
                 out = Screen(w, h, self.prefs.theme, plain)
                 self.panel.draw(out)
-        if self.notify and w >= 20:
+        if self.notify and w >= 20 and h >= 6:
             out.clear_row(h - 1)
-            out.centered(h - 1, self.notify, "accent")
+            if self.tips:
+                pairs = self.tips
+                if w < cells(self.notify) and pairs[0][0] == "Space":
+                    pairs = (
+                        [("Space", "next"), ("?", "help"), ("q", "quit")]
+                        if w >= 28
+                        else [("Space", "next"), ("?", "help")]
+                    )
+                gap = 3 if w >= 46 else 2
+                width = min(w, sum(cells(k + " " + v) + gap for k, v in pairs) - gap)
+                hints(out, (w - width) // 2, width, pairs)
+            else:
+                out.centered(h - 1, cut(clean(self.notify), w, "…"), "accent")
         return out
 
     def handle(self, key, paste=""):
@@ -435,6 +489,14 @@ class App:
                 self.running = False
             return
         if p.field is not None:
+            if key in {"escape", "tab"} and tag == "marks":
+                # Leave typing mode on the result, so edit, view and delete
+                # act on the passage the reader just found.
+                mark = p.current()
+                p.field = None
+                p.index = next((i for i, e in enumerate(p.entries) if e.value == mark), 0)
+                p.first = None
+                return
             if key == "escape":
                 if tag in {"commands", "search", "prompt", "switch"}:
                     self.dismiss()
@@ -510,6 +572,8 @@ class App:
     def click(self, action, right=False):
         if not action:
             return
+        self.notify = ""
+        self.last_input = time.monotonic()
         kind, value = action
         if kind == "choice" and self.panel:
             self.panel.index = value
@@ -536,7 +600,7 @@ class App:
 
     def switcher(self):
         def switch(item):
-            self.open(item.path)
+            self.shelf.open(item)
 
         panel = Panel(
             "Switch books",
@@ -568,7 +632,10 @@ class App:
     def selection_actions(self):
         def choose(key):
             self.dismiss()
-            self.key(key)
+            if self.reader and self.reader.select is not None:
+                self.key(key)
+            else:
+                self.say("Selection no longer fits. Select the passage again.")
 
         entries = [
             Choice("Highlight", "enter", right="Enter"),
@@ -604,7 +671,7 @@ class App:
                 self.selection_actions()
             elif key == "/":
                 t.pattern = False
-                t.search(r.quote()[1])
+                t.search(clean(r.quote()[1]))
             elif key == " ":
                 r.anchor = r.select if r.anchor is None else None
                 r.first_word = r.word if r.anchor is not None else None
@@ -656,7 +723,7 @@ class App:
             self.running = False
         elif key == "tab":
             self.shelf.show(focus=r.item.id)
-            if self.db.roots() and not self.shelf.pending:
+            if self.db.has_sources() and not self.shelf.pending:
                 self.shelf.scan(quiet=True)
         elif key == "o":
             self.shelf.browse()
@@ -724,8 +791,11 @@ class App:
             elif key == "m" and self.prefs.minutes and not self.prefs.footer:
                 self.say(r.chapter_estimate() if self.prefs.chapter_time else r.estimate())
         elif key == "c":
-            themes = list(THEMES)
-            self.preference("theme", themes[(themes.index(self.prefs.theme) + 1) % len(themes)])
+            if color_depth() <= 16:
+                self.say("Themes need 256 colors" if color_depth() else "Color is disabled")
+            else:
+                themes = list(THEMES)
+                self.preference("theme", themes[(themes.index(self.prefs.theme) + 1) % len(themes)])
         elif key in {"+", "-"}:
             self.preference(
                 "width", min(120, max(30, self.prefs.width + (2 if key == "+" else -2)))

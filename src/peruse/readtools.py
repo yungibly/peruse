@@ -52,6 +52,7 @@ class ReadTools:
         self.stop = threading.Event()
         self.pattern = False
         self.pending = False
+        self.last_mark = None
 
     @property
     def r(self):
@@ -170,11 +171,10 @@ class ReadTools:
             r = self.r
             hit = p.entries.hits[i]
             pos = hit.pos
-            text = r.layout.block(pos).text
-            start, end = max(0, pos.offset - 220), pos.offset + hit.length
-            excerpt = text[start : min(end + 450, start + 1100)]
+            excerpt, start = hit.context(r.book, 220, 450)
+            end = pos.offset + hit.length
             title = r.toc[r.chapter_at(pos)].title
-            return Excerpt(title, excerpt, (pos.offset - start, end - start))
+            return Excerpt(title, excerpt[:1100], (pos.offset - start, end - start))
 
         p = Panel(
             "Find in book",
@@ -269,6 +269,7 @@ class ReadTools:
             start = hit.pos
         r.move_to(start, True, text=True)
         r.match = hit.pos, hit.length
+        r.match_end = hit.end
         self.app.panel = None
         self.app.say(f"{r.result + 1} of {len(r.results)}   n next   N previous")
 
@@ -287,12 +288,23 @@ class ReadTools:
         if link.image:
             r.picture = Picture(r.pos.section, link.href)
         elif note := r.book.notes.get(link.href):
+            reference = None
+            if pos := link.source:
+                text = r.layout.block(pos).text
+                left = max(0, pos.offset - 1200)
+                start = pos.offset - left
+                reference = Excerpt(
+                    r.toc[r.chapter_at(pos)].title,
+                    text[left : pos.offset + 450],
+                    (start, start + len(link.label)),
+                )
             self.app.present(
                 Panel(
                     "Footnote",
                     "footnote",
                     body=note,
                     placeholder=link.href,
+                    reference=reference,
                     footer=[("Esc", "back"), ("↑ ↓", "scroll")],
                 )
             )
@@ -360,16 +372,9 @@ class ReadTools:
         r = self.r
         pos, text = r.quote()
         if r.match and r.select is None:
-            hit, length = r.match
-            # A long phrase may span several display rows.
-            block = r.layout.block(hit)
-            if (
-                hit.section != pos.section
-                or hit.block != pos.block
-                or not pos.offset <= hit.offset
-                or pos.offset + len(text) < hit.offset + length
-            ):
-                pos, text = hit, clean(block.text[hit.offset : hit.offset + length])
+            hit = r.results[r.result]
+            pos = hit.pos
+            text, _ = hit.context(r.book)
         if kind == "bookmark":
             pos = r.match[0] if r.match else r.pos
             existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
@@ -382,7 +387,10 @@ class ReadTools:
         def save(note=""):
             if kind == "note" and not note.strip():
                 return
-            self.db.annotate(r.item.id, kind, pos, text, note, r.toc[r.chapter_at(pos)].title)
+            mark = self.db.annotate(
+                r.item.id, kind, pos, text, note, r.toc[r.chapter_at(pos)].title
+            )
+            self.last_mark = mark.id
             self._reload_marks()
             r.anchor = r.select = None
             self.app.say(f"{kind.capitalize()} saved   B to view")
@@ -392,7 +400,7 @@ class ReadTools:
         else:
             save()
 
-    def marks(self, all_books=False, index=0, replace=False):
+    def marks(self, all_books=False, index=None, replace=False):
         book_id = None if all_books else self.r.item.id
         marks = self.db.annotations(book_id)
         books = {item.id: item for item in self.db.items()} if all_books else {book_id: self.r.item}
@@ -404,26 +412,45 @@ class ReadTools:
                 self.r.move_to(a.pos, True)
                 self.app.panel = None
             else:
-                self.app.open(books[a.book_id].path, a.pos)
+                if item := books.get(a.book_id):
+                    self.app.shelf.open(item, a.pos)
+                else:
+                    self.app.say("Book removed from the library")
 
         entries = [
             Choice(
                 a.note or a.text or a.chapter,
                 a,
-                books[a.book_id].meta.title if all_books else a.chapter,
+                books[a.book_id].meta.title if all_books else "",
                 a.kind.capitalize(),
                 f"{a.chapter} {a.text}",
             )
             for a in marks
             if a.book_id in books
         ]
+
+        if index is None:
+            index = next((i for i, e in enumerate(entries) if e.value.id == self.last_mark), 0)
+            self.last_mark = None
+
+        def preview(a):
+            if self.r and a.book_id == self.r.item.id and not self.r.book.page:
+                block = self.r.layout.block(self.r.layout.clamp(a.pos))
+                if a.text and block.text[a.pos.offset :].startswith(a.text):
+                    left = max(0, a.pos.offset - 180)
+                    begin = a.pos.offset - left
+                    return Excerpt(
+                        a.chapter, block.text[left : left + 900], (begin, begin + len(a.text))
+                    )
+            return Excerpt(a.chapter, a.text[:1200])
+
         panel = Panel(
             "All marks" if all_books else "Bookmarks & notes",
             "marks",
             choose,
             entries,
             index=index,
-            preview=lambda a: Excerpt(a.chapter, "\n".join(filter(None, [a.text, a.note]))[:1600]),
+            preview=preview,
             message="No marks yet. Press b to bookmark or v to select a passage.",
             footer=[
                 ("Enter", "go"),

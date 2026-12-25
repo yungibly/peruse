@@ -252,7 +252,7 @@ class Excerpt:
         a, b = self.match or (0, 0)
         rows = list(wrap(Block(self.text), 0, 0, width))
         hit = next((i for i, row in enumerate(rows) if row.end > a), 0)
-        start = max(0, min(hit - 1, len(rows) - height))
+        start = max(0, min(hit - int(height > 1), len(rows) - height))
         for row in rows[start : start + height]:
             y += 1
             if b <= row.pos.offset or a >= row.end:
@@ -292,6 +292,7 @@ class Panel:
     limit: int = 0
     parent: Panel | None = None
     preview: Callable[[Any], Excerpt] | None = None
+    reference: Excerpt | None = None
     first: int | None = None
     last_index: int | None = None
 
@@ -532,7 +533,7 @@ def reading_panel(out: Screen, panel: Panel, measure: int):
             for t in out.targets
             if t.action[0] == "link" and t.action[1].href == panel.placeholder
         ),
-        0,
+        None,
     )
     original_footer = out.lines[-1].copy()
     controls = []
@@ -582,7 +583,13 @@ def reading_panel(out: Screen, panel: Panel, measure: int):
             0,
         )
     # Scroll the view just enough to keep the active passage visible.
-    shift = max(0, anchor + 1 - context_end)
+    if is_note and anchor is None and panel.reference:
+        # A narrower window can push the link onto a different page. Keep a
+        # local excerpt while the note is open without moving the bookmark.
+        for y in range(context_end):
+            out.clear_row(y)
+        panel.reference.draw(out, 0, left, width, context_end - 1)
+    shift = max(0, (anchor or 0) + 1 - context_end)
     if shift:
         # Start at a paragraph break if one is nearby. A full page of prose
         # may have no break at all. Keep the last reference in view and never

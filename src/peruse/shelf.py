@@ -195,12 +195,12 @@ class Shelf:
         else:
             self.browse()
 
-    def open(self, item):
+    def open(self, item, position=None):
         if item is None:
             if not self.filtered():
                 self.browse()
             return
-        if self.marked:
+        if self.marked and self.app.panel and self.app.panel.tag == "shelf":
             self.select()
             return
         resolved = self.db.resolve(item.id)
@@ -209,7 +209,7 @@ class Shelf:
             self.app.say("Book removed from the library")
             return
         if not resolved.missing:
-            self.app.open(resolved.path)
+            self.app.open(resolved.path, position)
             return
 
         def locate(value):
@@ -224,7 +224,7 @@ class Shelf:
                         self.app.say("")
                 if self.app.running and self.app.panel is parent:
                     self.refresh(resolved.id)
-                    self.app.open(path)
+                    self.app.open(path, position)
 
             self.app.say("Checking file…")
             self.app.run_task(reconnect())

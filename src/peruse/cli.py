@@ -119,6 +119,8 @@ def resume(db, demo):
         others = [i for i in db.items() if i.id != item.id and not i.missing]
         if others:
             item = next((i for i in others if i.opened and i.status == "reading"), None)
+            if item:
+                item = db.resolve(item.id)
     return item.path if item and item.status != "finished" else None
 
 
@@ -197,8 +199,9 @@ def run(args, p):
             matches = db.items(query)
             if not matches and any(os.sep in v or formats.supported(Path(v)) for v in args.books):
                 p.error("Cannot find " + clean(next(str(v) for v in paths if not v.exists())))
-            if len(matches) == 1 and not args.library and not matches[0].missing:
-                start["path"] = matches[0].path
+            item = db.resolve(matches[0].id) if len(matches) == 1 and not args.library else None
+            if item and not item.missing:
+                start["path"] = item.path
             else:
                 start["query"] = query
         elif not args.library and (path := resume(db, DEMO)):

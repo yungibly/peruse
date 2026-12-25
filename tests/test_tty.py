@@ -136,3 +136,24 @@ def test_search_library_and_open_matching_book(tmp_path):
         reader.see("Show", "Evening reads")
         reader.send("G\r")
         reader.see("Evening reads", "★ Indigo Bridge", absent="Orange Coast")
+
+
+def test_relative_filename_match_and_quick_switch(tmp_path):
+    books = tmp_path / "My books"
+    books.mkdir()
+    title = books / "windows.md"
+    title.write_text("# Summer wind\n\nA moving tree.", encoding="utf8")
+    with peruse(tmp_path, str(title)) as reader:
+        reader.see("Summer wind")
+    with peruse(tmp_path, "--demo") as reader:
+        reader.see("The Night Ferry")
+        reader.send("\x10")
+        reader.see("Switch books", "Summer wind")
+        reader.send("\r")
+        reader.see("A moving tree.")
+        reader.send(".")
+        reader.see("windows.md", "add folder")
+        reader.send("\x1b")
+        reader.see("A moving tree.")
+    with peruse(tmp_path, "windows.md") as reader:
+        reader.see("A moving tree.")

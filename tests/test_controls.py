@@ -16,7 +16,7 @@ from peruse.find import find
 from peruse.layout import cells
 from peruse.library import Library
 from peruse.model import Block, Book, Metadata, Position, Section
-from peruse.panels import Choice, Field, Panel
+from peruse.panels import Choice, Field, Panel, reading_panel
 from peruse.screen import Screen
 from peruse.shelf import DEMO
 from peruse.terminal import Terminal
@@ -82,6 +82,18 @@ async def test_footnote_leaves_reference_visible_without_affecting_page(app):
     assert "Footnote line 49" in note.text()
     assert len(note.lines) == 24
     assert press(app, "escape").text() == before
+
+
+@pytest.mark.parametrize("height", [12, 24, 48])
+def test_footnote_over_unbroken_paragraph(height):
+    page = Screen(84, height)
+    for y in range(height):
+        page.put(y, 10, f"Paragraph line {y}.")
+    page.put(height - 2, 30, "[1]", action=("link", SimpleNamespace(href="#n")))
+    panel = Panel("Footnote", "footnote", body="One line.", placeholder="#n")
+    reading_panel(page, panel, 68)
+    assert len(page.lines) == height
+    assert "[1]" in page.text() and "One line." in page.text()
 
 
 def test_search_matches_typography_and_preserves_offsets():
@@ -193,3 +205,121 @@ async def test_small_window_search_and_title_jump(app):
     assert any("hit" in p.style and p.text == "keeper" for line in out.lines for p in line)
     press(app, "escape", "u")
     assert app.reader.pos == Position()
+
+
+def test_search_equivalent_kana_keeps_original_characters():
+    pieces = ["がぎぐげご", "か\u3099き\u3099く\u3099け\u3099こ\u3099"]
+    source = "雨が " + "・".join(pieces) + "。"
+    book = Book(Metadata("Source"), [Section("s", [Block(source)])])
+    for query in pieces:
+        results = find(book, query, False, threading.Event())
+        assert len(results) == 2
+        for hit, original in zip(results, pieces):
+            assert hit.context(book)[0] == original
+            assert source[hit.pos.offset : hit.end.offset] == original
+    assert not find(book, "かきくけこ", False, threading.Event())
+
+
+@pytest.mark.asyncio
+async def test_find_a_selection_across_paragraphs_then_annotate(app):
+    press(app, "home", "v", "down", " ", "down", "down")
+    pos, text = app.reader.quote()
+    assert "\n" in text
+    press(app, "/")
+    view = await settle(app)
+    assert len(app.panel.entries) == 1
+    assert "pears" in view.text() and "crossing" in view.text()
+    page = press(app, "enter")
+    highlighted = "".join(p.text for line in page.lines for p in line if "hit" in p.style)
+    assert "pears" in highlighted and "crossing" in highlighted
+    press(app, "a", *"Keep both", "enter")
+    note = app.reader.marks[0]
+    assert (note.pos, note.text) == (pos, text)
+    assert "Keep both" in app.db.export()
+
+
+@pytest.mark.asyncio
+async def test_selection_menu_cannot_apply_after_selection_lost_on_resize(app):
+    press(app, "v", "down", " ", *(["down"] * 8), "?")
+    assert app.panel.tag == "selection"
+    view = app.draw(31, 10)
+    assert app.panel is None and app.reader.select is None
+    assert "Selection" in view.text()
+    assert not app.reader.marks
+
+
+@pytest.mark.asyncio
+async def test_preferences_mouse_direction_and_explicit_restore(app):
+    view = press(app, ",", "down")
+    for arrows, offset, value in [("← →", 0, 66), ("← →", 2, 68), ("↑ ↓", 0, 0), ("↑ ↓", 2, 1)]:
+        y, x = next((i, p.x) for i, row in enumerate(view.lines) for p in row if p.text == arrows)
+        app.click(view.clicked(y, x + offset))
+        view = app.draw(84, 24)
+        assert (app.prefs.width if arrows.startswith("←") else app.panel.index) == value
+    press(app, "right", "end", "left", "right")
+    assert app.prefs.width == 70 and app.panel.tag == "settings"
+    press(app, "enter", "enter")
+    assert app.prefs.width == 70 and app.panel.tag == "settings"
+    press(app, "enter", "down", "enter")
+    assert app.prefs.width == 68 and app.panel.tag == "settings"
+
+
+@pytest.mark.asyncio
+async def test_just_saved_mark_and_actions_after_filter(app):
+    press(app, "a", *"First", "enter", " ", "a", *"Second", "enter", "B")
+    assert app.panel.current().note == "Second"
+    press(app, "/", *"nonesuch")
+    assert "No marks yet" not in app.draw(84, 24).text()
+    press(app, "c-u", *"second", "tab", "e")
+    assert app.panel.field.value == "Second"
+    press(app, "!", "enter")
+    assert app.panel.current().note == "Second!"
+    press(app, "/", *"first", "escape", "i")
+    assert "First" in app.panel.body
+
+
+@pytest.mark.asyncio
+async def test_footnote_keeps_a_reference_when_smaller_page_no_longer_contains_it(app):
+    before = app.reader.pos
+    press(app, "enter")
+    for w, h in [(31, 11), (20, 6), (84, 24)]:
+        note = app.draw(w, h)
+        assert "[1]" in note.text()
+        assert "Our school" in note.text()
+        assert len(note.lines) == h and app.reader.pos == before
+    assert "teaching my brother.[1]" in press(app, "escape").text()
+
+
+@pytest.mark.asyncio
+async def test_switcher_is_independent_of_shelf_selection(app, tmp_path):
+    other = tmp_path / "Second.md"
+    other.write_text("# Second\n\nA winter tide.", encoding="utf8")
+    app.db.add(other)
+    press(app, "tab")
+    await settle(app)
+    press(app, "x", "tab", "c-p", "enter")
+    await settle(app)
+    assert app.reader.item.path == other and not app.panel
+
+
+@pytest.mark.asyncio
+async def test_reader_does_not_reuse_a_path_taken_by_another_book(app, tmp_path):
+    folder = tmp_path / "Books"
+    folder.mkdir()
+    old = folder / "First.md"
+    old.write_text("# First\n\nA winter tide.", encoding="utf8")
+    app.db.scan([folder])
+    app.open(old)
+    await settle(app)
+    original = app.reader.item.id
+    press(app, "b")
+    moved = old.rename(folder / "Moved.md")
+    old.write_text("# Second\n\nA summer storm.", encoding="utf8")
+    press(app, "tab")
+    await settle(app)
+    assert app.db.get(original).path == moved
+    press(app, "/", *"Second", "enter")
+    view = await settle(app)
+    assert "A summer storm" in view.text()
+    assert app.reader.item.id != original and not app.reader.marks
+    assert len(app.db.annotations(original)) == 1
