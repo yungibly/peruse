@@ -98,6 +98,8 @@ class Reading:
         self.result = -1
         self.match: tuple[Position, int] | None = None
         self.match_end: Position | None = None
+        self.focus: Position | None = None
+        self._focus_origin: Position | None = None
         self.select: int | None = None
         self.anchor: int | None = None
         self.word: int | None = None
@@ -176,6 +178,9 @@ class Reading:
         if jump:
             self._clear_pages()
         self.pos = pos
+        self._focus_origin = None
+        if self.focus is not None:
+            self.focus = pos
         self.select = self.anchor = self.match = None
         fit_width = self.picture and not self.picture.key and self.picture.fits_width
         if self.explicit_page and not text:
@@ -241,6 +246,41 @@ class Reading:
         self._clear_pages()
         self.move_to(self.layout.move(self.pos, count))
 
+    def toggle_focus(self):
+        if self.focus is not None:
+            self.focus = None
+            self._focus_origin = None
+        elif self.rows and not self.picture:
+            self.automatic = False
+            self.focus = self.pos
+            self._focused_passage()
+
+    def _focused_passage(self) -> tuple[Position, Position] | None:
+        if self.focus is None or not self.rows or self.select is not None:
+            return None
+        anchor = self.match[0] if self.match else self.focus
+        passages = self.layout.passages(self.rows)
+        passage = next((p for p in passages if p[1] > anchor), passages[-1])
+        self.focus = passage[0]
+        return passage
+
+    def step_focus(self, direction: int) -> bool:
+        """Stay on the current page until the next passage needs a turn."""
+        if self.focus is None:
+            return False
+        self.match = None
+        starts = [start for start, _ in self.layout.passages(self.rows)]
+        index = bisect_right(starts, self.focus) - 1 + direction
+        if 0 <= index < len(starts):
+            self.focus = starts[index]
+            return True
+        previous = self.pos
+        if not self.turn(direction):
+            return False
+        if direction < 0:
+            self.focus = self.layout.move(previous, -1)
+        return True
+
     def end(self):
         license_page = self.book.backmatter is not None and self.pos >= self.book.backmatter
         end = (
@@ -264,8 +304,8 @@ class Reading:
         self.move_to(end, True)
 
     def match_line(self) -> int:
-        if self.match:
-            hit = self.match[0]
+        hit = self.match[0] if self.match else self.focus
+        if hit is not None:
             for i, row in enumerate(self.rows):
                 if row.pos <= hit < Position(row.pos.section, row.pos.block, row.end):
                     return i
@@ -519,6 +559,11 @@ class Reading:
             self.layout = Layout(self.book, width, self.prefs.compact, verse_margin=2 * gutter)
         if resized:
             self._clear_pages()
+            if self._focus_origin is not None and self.select is None:
+                # A narrow window may have moved the focused paragraph to
+                # the top. Restore its context when there is room again.
+                self.pos, self._focus_origin = self._focus_origin, None
+                self.dirty = True
         self.height, self.columns = height, len(xs)
         self.after = self.pos
         thumbnails = self.prefs.illustrations == "On" or (
@@ -571,6 +616,18 @@ class Reading:
                 self.dirty = True
                 self.draw(out, preview_footer=preview_footer)
                 return
+        elif (
+            resized
+            and self.focus
+            and self.select is None
+            and self.after
+            and self.focus >= self.after
+        ):
+            # A shorter window may push the active paragraph past the fold.
+            self._focus_origin, self.pos = self.pos, self.focus
+            self.dirty = True
+            self.draw(out, preview_footer=preview_footer)
+            return
         cleared = False
         if restore and not self._restore_selection(restore):
             if self.pos != restore[0]:
@@ -588,6 +645,7 @@ class Reading:
                 self.anchor = min(self.anchor, max(0, len(visible) - 1))
         if self.select is not None and visible:
             (first, begin), (last, end) = self.selection()
+        focus = self._focused_passage()
         for i, (row, y, x, measure) in enumerate(visible):
             selected = None
             if self.select is not None and first <= i <= last:
@@ -599,7 +657,7 @@ class Reading:
             indent = 0
             if block.kind in {"h1", "h2", "rule", "caption"}:
                 indent = max(0, (measure - cells(row.text) - cells(row.prefix)) // 2)
-            self._row(out, row, block, y, x + indent, measure - indent, selected)
+            self._row(out, row, block, y, x + indent, measure - indent, selected, focus)
         if self.select is not None:
             compact = out.w < 52
             actions = [
@@ -680,6 +738,7 @@ class Reading:
         x: int,
         width: int,
         selected: tuple[int, int] | None,
+        focus: tuple[Position, Position] | None,
     ):
         pos = row.pos
         base = {"quote": "italic", "pre": "accent", "rule": "muted", "image": "accent"}.get(
@@ -693,6 +752,17 @@ class Reading:
             base = "muted italic"
         marks = self.marked.get((pos.section, pos.block), ())
         ranges = [(*selected, "selected", None)] if selected else []
+        if focus:
+            begin, end = focus
+            if (pos.section, pos.block) != (begin.section, begin.block):
+                base = "muted"
+            else:
+                if base == "muted italic":
+                    base = "italic"
+                if pos.offset < begin.offset:
+                    ranges.append((pos.offset, begin.offset, "muted", None))
+                if end.offset < row.end:
+                    ranges.append((end.offset, row.end, "muted", None))
         for mark, start, length, first in marks:
             if first and pos.offset <= start < max(row.end, pos.offset + 1) and x >= 2:
                 out.put(

@@ -250,6 +250,29 @@ def test_image_and_caption_share_space_and_turn_together():
     assert tall.after == Position(0, 2, len("First\n"))
 
 
+def test_focus_passages_respect_dialogue_names_stanzas_and_cjk():
+    sentences = [
+        "“My dear Mr. Bennet,” she said in a quiet voice, “are you listening?”",
+        "He looked up from his long letter and nodded in reply.",
+        "She folded her hands together, then began again.",
+    ]
+    verse = "First line.\nSecond line.\nThird line."
+    cjk = "雨が降る。風が吹く。海が見える。" * 4
+    blocks = [
+        Block("Opening", "h2"),
+        Block(" ".join(sentences)),
+        Block("·", "rule"),
+        Block(verse, "verse"),
+        Block(cjk),
+    ]
+    layout = Layout(Book(Metadata("Story"), [Section("Chapter", blocks)]), 16)
+    rows = [row for row in layout.page(Position(), 100).rows if row]
+    passages = layout.passages(rows)
+    assert [
+        blocks[start.block].text[start.offset : end.offset].strip() for start, end in passages
+    ] == sentences + [verse] + ["雨が降る。", "風が吹く。", "海が見える。"] * 4
+
+
 def test_late_search_and_illustration_captions():
     book = Book(
         Metadata("Test"),

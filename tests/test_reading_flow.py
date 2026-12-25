@@ -217,6 +217,71 @@ def test_verse_overhang_preserves_alignment_and_selection_after_resize():
     assert len(reader.rows) == 3 and reader.quote() == (Position(0, 0, 8), line)
 
 
+@pytest.mark.parametrize("spread,cols", [(False, 80), (True, 124)])
+def test_focus_steps_keep_text_still_and_reverse_across_pages(spread, cols):
+    blocks = [Block("Heading", "h2"), *(Block(f"Passage {i}") for i in range(1, 22))]
+    book = Book(Metadata("Heading"), [Section("Heading", blocks)])
+    reader = Reading(book, _item(book), Preferences(spread=spread), [])
+    reader.draw(initial := Screen(cols, 12))
+    reader.automatic = True
+    reader.toggle_focus()
+    assert not reader.automatic and reader.focus == Position(0, 1)
+    assert not reader.step_focus(-1)
+    positions = []
+    for index in range(1, 22):
+        reader.draw(page := Screen(cols, 12))
+        positions.append(reader.pos)
+        if reader.pos == Position():
+            assert page.text() == initial.text()
+        active = [p.text for line in page.lines[:-1] for p in line if "muted" not in p.style]
+        assert active == [f"Passage {index}"]
+        assert reader.step_focus(1) == (index < 21)
+    for index in range(20, 0, -1):
+        assert reader.step_focus(-1)
+        reader.draw(Screen(cols, 12))
+        assert (reader.pos, reader.focus) == (positions[index - 1], Position(0, index))
+    reader.toggle_focus()
+    reader.draw(again := Screen(cols, 12))
+    assert reader.focus is None and again.lines == initial.lines
+
+
+def test_focus_tracks_search_selection_and_a_smaller_window():
+    blocks = [Block(f"Stanza {i}\nA second line.", "verse") for i in range(8)]
+    book = Book(Metadata("Verse"), [Section("Title", blocks)])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.match = Position(0, 4, 3), 2
+    reader.toggle_focus()
+    assert reader.focus == Position(0, 4)
+    assert reader.step_focus(1) and reader.match is None
+    reader.draw(full := Screen(80, 24))
+    reader.draw(small := Screen(50, 9))
+    assert reader.focus == Position(0, 5) and "Stanza 5" in small.text()
+    reader.draw(restored := Screen(80, 24))
+    assert restored.lines == full.lines
+    reader.draw(Screen(50, 9))
+    assert reader.step_focus(1)
+    reader.draw(Screen(50, 9))
+    reader.start_selection()
+    assert reader.quote() == (Position(0, 6), "Stanza 6")
+
+
+def test_focus_splits_long_prose_within_a_line_without_reflow():
+    first = "She went home."
+    second = "Mr. Pym stayed."
+    block = Block(f"{first} {second} " + "The tide rose. " * 30)
+    book = Book(Metadata("Title"), [Section("Title", [block])])
+    reader = Reading(book, _item(book), Preferences(width=40), [])
+    reader.draw(plain := Screen(80, 24))
+    reader.toggle_focus()
+    assert reader.step_focus(1)
+    reader.draw(focused := Screen(80, 24))
+    assert focused.text() == plain.text()
+    assert reader.focus == Position(0, 0, len(first) + 1)
+    active = [p.text for line in focused.lines[:-1] for p in line if "muted" not in p.style]
+    assert "".join(active).strip() == second
+
+
 def test_illustration_captions_remain_searchable_but_distinct_from_dialogue(tmp_path):
     body = (
         '<h2 id="two"><br/><span class="caption">Sails up.</span><br/><br/>Chapter II.</h2>'

@@ -8,7 +8,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import islice
+from itertools import groupby, islice
 
 import regex
 from wcwidth import wcswidth
@@ -21,6 +21,11 @@ _GRAPHEME = regex.compile(r"\X")
 _BREAK = regex.compile(r"\p{Han}|\p{Hiragana}|\p{Katakana}|\p{Hangul}")
 _OPEN = set("《「『（【〈〔〖")
 _CLOSE = set("，。、！？：；》」』）】〉〕〗…")
+# Short paragraphs and stanzas stay together in focus mode. A long prose
+# paragraph gets smaller stops, without pausing at "Mr. Bennet" or initials.
+_SENTENCE_BREAK = regex.compile(
+    r"""(?:[!?]|(?<!\b(?:Mr|Mrs|Ms|Dr|St|Prof|[A-Z]))\.)[)"'’”»]*\s+|[。！？][」』】]*\s*|\n+"""
+)
 
 
 def clean(text: str) -> str:
@@ -313,6 +318,27 @@ class Layout:
             if row is not None or blanks:
                 remaining -= 1
         return last
+
+    def passages(self, rows: list[Row]) -> list[tuple[Position, Position]]:
+        """Return visible reading units as half-open source ranges."""
+        text = [
+            row
+            for row in rows
+            if self.block(row.pos).kind in {"p", "quote", "verse", "list", "pre"}
+        ]
+        result = []
+        for key, group in groupby(text or rows, lambda r: (r.pos.section, r.pos.block)):
+            lines = list(group)
+            start, end = lines[0].pos, lines[-1].end
+            block = self.block(start)
+            if block.kind in {"p", "quote"} and len(lines) > 6:
+                for match in _SENTENCE_BREAK.finditer(block.text, start.offset, end):
+                    boundary = Position(*key, match.end())
+                    result.append((start, boundary))
+                    start = boundary
+            if start.offset < end:
+                result.append((start, Position(*key, end)))
+        return result
 
     def scan(self, pos: Position) -> bool:
         if not self.book.page:
