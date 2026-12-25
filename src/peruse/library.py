@@ -103,6 +103,16 @@ CREATE TABLE IF NOT EXISTS books (
 );
 CREATE INDEX IF NOT EXISTS by_digest ON books(digest);
 CREATE INDEX IF NOT EXISTS by_recent ON books(opened DESC);
+CREATE TABLE IF NOT EXISTS reading_excerpts (
+    book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
+    chapter TEXT NOT NULL,
+    passage TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_reading_excerpt AFTER UPDATE OF status, digest ON books
+WHEN NEW.status='new' OR NEW.digest<>OLD.digest
+BEGIN
+    DELETE FROM reading_excerpts WHERE book_id=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS annotations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -500,24 +510,48 @@ class Library:
             (time.time(), book_id),
         )
 
-    def save(self, book_id: int, pos: Position, progress: float, seconds: float = 0) -> None:
-        """Save the location and add elapsed seconds. A completed book stays complete."""
-        self._write(
-            """UPDATE books SET section=?, block=?, offset=?, opened=?, seconds=seconds+?,
-               progress=?,
-               status=CASE WHEN status='finished' OR ?>=1 THEN 'finished' ELSE 'reading' END
-               WHERE id=?""",
-            (
-                pos.section,
-                pos.block,
-                pos.offset,
-                time.time(),
-                max(0.0, seconds),
-                min(1.0, max(0.0, progress)),
-                progress,
-                book_id,
-            ),
+    def excerpt(self, book_id: int) -> tuple[str, str] | None:
+        """Fetch only the focused book's passage, never the whole shelf's text."""
+        rows = self._rows(
+            "SELECT chapter, passage FROM reading_excerpts WHERE book_id=?", (book_id,)
         )
+        return (rows[0]["chapter"], rows[0]["passage"]) if rows else None
+
+    def save(
+        self,
+        book_id: int,
+        pos: Position,
+        progress: float,
+        seconds: float = 0,
+        *,
+        excerpt: tuple[str, str] | None = None,
+    ) -> None:
+        """Save the location and add elapsed seconds. A completed book stays complete."""
+        with self._lock, self._db:
+            saved = self._db.execute(
+                """UPDATE books SET section=?, block=?, offset=?, opened=?, seconds=seconds+?,
+                   progress=?,
+                   status=CASE WHEN status='finished' OR ?>=1 THEN 'finished' ELSE 'reading' END
+                   WHERE id=?""",
+                (
+                    pos.section,
+                    pos.block,
+                    pos.offset,
+                    time.time(),
+                    max(0.0, seconds),
+                    min(1.0, max(0.0, progress)),
+                    progress,
+                    book_id,
+                ),
+            )
+            if excerpt and saved.rowcount:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO reading_excerpts VALUES (?, ?, ?)",
+                    (book_id, *excerpt),
+                )
+            else:
+                self._db.execute("DELETE FROM reading_excerpts WHERE book_id=?", (book_id,))
+            self._listing = None
 
     def set_status(self, book_id: int | Iterable[int], status: str) -> None:
         """Marking a book new clears its position but keeps notes and reading time."""

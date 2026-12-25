@@ -203,7 +203,7 @@ class LibraryView(Panel):
         entry.draw_label(out, y, x, end - x, focus, marked=marked, byline=byline)
         out.target(y, left, width, ("choice", index))
 
-    def _summary(self, out, y, left, width, byline):
+    def _summary(self, out, y, left, width, byline, bottom):
         item = self.current()
         m = item.meta
         parts = [book_format(item)]
@@ -220,8 +220,25 @@ class LibraryView(Panel):
         elif item.status == "new":
             parts.append("Unread")
         parts = [part for part in parts if part and part != self.title]
-        parent = item.path.parent.name
-        parts.append(item.path.name if parent == self.title else str(Path(parent, item.path.name)))
+        # Keep the shelf's page size stable. Only use rows left after every
+        # book fits, with one line of breathing room above the shortcuts.
+        room = min(3, bottom - y - 2)
+        preview = self.shelf.preview(item) if width >= 32 and room >= 2 else None
+        if preview:
+            chapter, text = preview
+            if chapter.casefold().rstrip(".") != m.title.casefold().rstrip("."):
+                parts.insert(0, chapter)
+            rows = list(wrap(Block(text), 0, 0, width - 2))
+            for i, row in enumerate(rows[:room], 1):
+                line = row.text
+                if i == room and i < len(rows) and not text.startswith("\n", row.end):
+                    line = cut(line, width - 3).rstrip() + "…"
+                out.put(y + i, left + 2, line, "", width - 2, ("choice", self.index))
+        if not preview or self.entries[self.index].edition:
+            parent = item.path.parent.name
+            parts.append(
+                item.path.name if parent == self.title else str(Path(parent, item.path.name))
+            )
         out.put(y, left + 2, "  ·  ".join(filter(None, parts)), "muted", width - 2, shorten=True)
         if self.field is None:
             out.target(y, left, width, ("key", "i"))
@@ -267,4 +284,4 @@ class LibraryView(Panel):
             self._row(out, y, left, width, index, byline)
             y += 1
         if summary:
-            self._summary(out, y + gap, left, width, byline)
+            self._summary(out, y + gap, left, width, byline, bottom)

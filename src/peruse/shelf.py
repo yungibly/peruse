@@ -7,6 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import formats
+from .layout import clean
 from .library import Item, natural
 from .model import Position
 from .panels import Choice, Field, Panel
@@ -51,7 +52,7 @@ def as_choice(item: Item, order: str) -> BookChoice:
     elif item.status == "finished":
         status = "Read"
     elif item.status == "reading":
-        status = f"{min(99, round(item.progress * 100))}%"
+        status = "<1%" if 0 < item.progress < 0.01 else f"{min(99, round(item.progress * 100))}%"
     detail = item.meta.author
     if order == "series" and item.meta.series:
         detail = f"{item.meta.series} {item.meta.number}".strip()
@@ -105,6 +106,49 @@ class Shelf:
         return bool(
             self.marked or self.query or self.group or self.collection or self.filter != "all"
         )
+
+    @staticmethod
+    def excerpt(reader) -> tuple[str, str] | None:
+        """Keep a few lines at the saved position without loading another page."""
+        pos, book = reader.pos, reader.book
+        if isinstance(book.sections, (list, tuple)):
+            blocks = book.sections[pos.section].blocks
+            for i in range(pos.block, min(len(blocks), pos.block + 6)):
+                block = blocks[i]
+                if block.kind not in {"p", "quote", "verse", "list"}:
+                    continue
+                start = pos.offset if i == pos.block else 0
+                text = block.text[start : start + 320].strip()
+                if text:
+                    break
+            else:
+                return None
+        else:
+            # Lazy documents include scans and comics. Only use visible rows,
+            # never invoking a PDF renderer or OCR during a save or shelf draw.
+            rows = reader.rows
+            if not rows or reader.picture:
+                return None
+            first = rows[0]
+            if (first.pos.section, first.pos.block) != (pos.section, pos.block):
+                return None
+            if pos.offset < first.pos.offset or pos.offset > first.end:
+                return None
+            text = " ".join(r.text for r in rows[:6] if r.pos.section == pos.section)[:320]
+        chapter = (
+            f"Page {pos.section + 1}"
+            if book.page
+            else reader.chapter.removeprefix(book.meta.title + " · ")
+        )
+        return clean(chapter[:120]), text
+
+    def preview(self, item: Item) -> tuple[str, str] | None:
+        if item.status != "reading" or item.missing:
+            return None
+        reader = self.app.reader
+        if reader and reader.item.id == item.id:
+            return self.excerpt(reader)
+        return self.db.excerpt(item.id)
 
     def clear_filter(self):
         current = self.app.panel.current()
