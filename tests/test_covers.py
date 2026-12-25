@@ -97,13 +97,15 @@ def test_comic_uses_front_cover_or_naturally_first_visible_page(tmp_path, declar
 
 
 def test_pdf_uses_first_page_without_the_text_reader(tmp_path, monkeypatch):
+    from peruse.formats import doc_layout
+
     path = tmp_path / "visit.pdf"
     with pymupdf.open() as doc:
         for fill in ((1, 0, 0), (0, 0, 1)):
             page = doc.new_page(width=480, height=960)
             page.draw_rect(page.rect, fill=fill)
         doc.save(path)
-    monkeypatch.setattr(covers.doc_layout, "open_book", lambda *_: pytest.fail("opened book"))
+    monkeypatch.setattr(doc_layout, "open_book", lambda *_: pytest.fail("opened book"))
     art = covers._thumbnail(path, ())
     assert art.height <= 480 and art.height == 2 * art.width
     assert color(art) == (255, 0, 0)

@@ -40,6 +40,7 @@ class App:
         self.tips = []
         self.expiry = 0.0
         self.jobs: set[asyncio.Task] = set()
+        self.grid_lock = asyncio.Lock()
         self.retired = []
         self.changed = asyncio.Event()
         self.output = ""
@@ -643,6 +644,8 @@ class App:
         kind, value = action
         if kind == "choice" and self.panel:
             self.panel.index = value
+            if isinstance(self.panel, PageGrid):
+                self.panel.digits = ""
             if right and self.panel.tag in {"shelf", "files"}:
                 self.shelf.context()
             elif not right:
@@ -793,7 +796,7 @@ class App:
                 * (max(1, r.height // 2) if key.startswith("c-") else 1)
             )
         elif key == "home":
-            r.move_to(Position(), True)
+            r.beginning()
         elif key == "J":
             r.move_to(r.book.start or Position(), True)
         elif key == "G":
@@ -910,7 +913,7 @@ class App:
             elif image.key and not vertical and r.plate_index is not None:
                 self.adjacent_plate(direction)
             elif not image.key:
-                self.turn(direction)
+                self.turn(direction, continuous=vertical)
         else:
             return False
         return True

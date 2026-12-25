@@ -241,9 +241,74 @@ async def test_illustration_gallery_can_browse_without_moving_or_follow_to_sourc
     assert reader.plate_index == 1 and reader.pos == origin
     screen = press(app, "right")
     assert "3 / 3" in screen.text() and reader.plate_index == 2
+    press(app, "b", "a")
+    app.handle("paste", "Afternoon")
+    press(app, "enter", "P")
+    assert app.panel.marked == {2}
+    assert len(reader.marks) == 2
+    assert all(
+        mark.pos == reader.plates[2].pos and mark.text == reader.plates[2].caption
+        for mark in reader.marks
+    )
+    press(app, "9", "enter")
+    assert isinstance(app.panel, PageGrid)
+    press(app, "escape")
     press(app, "escape")
     assert not reader.picture and reader.pos == origin
     press(app, "P", "3", "enter", "enter")
     assert not reader.picture and reader.pos == reader.plates[2].pos
     press(app, "u")
     assert reader.pos == origin
+
+
+async def test_search_redo_recovers_the_match_and_undo_origin(app, file):
+    await load(app, file)
+    before = press(app, "w", "down")
+    app.handle("/")
+    app.handle("paste", "harbour")
+    await settle(app)
+    press(app, "enter", "n")
+    reader = app.reader
+    assert reader.match
+    hit = reader.match
+    assert press(app, "u").graphics == before.graphics
+    press(app, "U")
+    assert reader.match == hit
+    press(app, "n")
+    assert reader.match != hit
+    assert press(app, "u").graphics == before.graphics
+
+
+async def test_grid_skips_retired_jobs_and_prioritizes_new_selection(app, file):
+    from threading import Event
+
+    from PIL import Image
+
+    await load(app, file)
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+    release = Event()
+    fetched = []
+
+    def slow(index, width):
+        fetched.append(index)
+        if len(fetched) == 1:
+            loop.call_soon_threadsafe(waiting.set)
+            release.wait(timeout=5)
+        return Image.new("RGB", (48, 72), "red")
+
+    app.reader.book.page = slow
+    press(app, "P")
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=4)
+        for _ in range(4):
+            press(app, "escape", "P")
+            await asyncio.sleep(0)
+        press(app, "end")
+        assert fetched == [0]
+    finally:
+        release.set()
+    await settle(app)
+    assert fetched[1] == 12
+    assert len(fetched) == 1 + len(app.draw(88, 25).graphics)
+    assert len(set(fetched)) == len(fetched)

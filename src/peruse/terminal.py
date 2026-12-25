@@ -162,6 +162,7 @@ class Terminal:
             self.app.handle(KEYS.get(key, key.value if isinstance(key, Keys) else key))
 
     def resized(self):
+        self.drag = None
         self.remeasure = True
         self.app.changed.set()
 

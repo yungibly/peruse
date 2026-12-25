@@ -14,7 +14,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 
-from .formats import doc_images, doc_layout, ebook_epub
+from .formats import doc_images, ebook_epub
 from .formats.ebook_io import MAX_IMAGE, decode, html, image_loader, member, read, resolve, xml
 from .graphics import cell_size, protocol
 from .library import Item
@@ -117,6 +117,8 @@ def _comic(path: Path) -> Image.Image:
 
 def _first_page(path: Path) -> Image.Image:
     # Share the reader's MuPDF lock. No text extraction, outline or OCR.
+    from .formats import doc_layout
+
     pdf = doc_layout.mupdf
     with doc_layout._access(), pdf.open(path, filetype="pdf") as doc:
         page = doc[0]

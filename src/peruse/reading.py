@@ -48,6 +48,9 @@ class _Place:
     explicit_page: bool
     focus: Position | None
     focus_origin: Position | None
+    match: tuple[Position, int] | None
+    result: int
+    mode: str
 
 
 @dataclass
@@ -248,6 +251,8 @@ class Reading:
         self.try_original = False
         if manual:
             self.page_view.mode = "page"
+            if self.focus is not None and self.focus.section != self.pos.section:
+                self.pos = self.focus
             self.dirty = True
         self.explicit_page = True
         self.picture = self.page_view.at(self.pos.section)
@@ -264,10 +269,19 @@ class Reading:
     @property
     def resume_pos(self) -> Position:
         """Save the passage being read, even when the page has stayed still."""
-        return self.focus if self.focus is not None and not self.picture else self.pos
+        return self.focus or self.pos
 
     def _place(self) -> _Place:
-        return _Place(self.pos, self.picture, self.explicit_page, self.focus, self._focus_origin)
+        return _Place(
+            self.pos,
+            self.picture,
+            self.explicit_page,
+            self.focus,
+            self._focus_origin,
+            self.match,
+            self.result,
+            self.page_view.mode,
+        )
 
     def move_to(self, pos: Position, jump=False, *, text=False):
         pos = self.layout.clamp(pos)
@@ -302,7 +316,13 @@ class Reading:
         self._clear_pages()
         self.move_to(place.pos)
         self.picture, self.explicit_page = place.picture, place.explicit_page
+        self.page_view.mode = place.mode
         self.focus, self._focus_origin = place.focus, place.focus_origin
+        # Keep the active match after back/forward, without retaining old result sets.
+        if place.match and 0 <= place.result < len(self.results):
+            hit = self.results[place.result]
+            if place.match == (hit.pos, hit.length):
+                self.match, self.match_end, self.result = place.match, hit.end, place.result
         return True
 
     def _clear_pages(self):
@@ -388,11 +408,16 @@ class Reading:
             self.focus = self.layout.move(previous, -1)
         return True
 
+    def beginning(self, pos: Position | None = None):
+        self.move_to(pos or Position(), jump=True)
+        if self.picture and (self.picture.fits_width or self.picture.zoom > 1):
+            self.picture.y = 0
+
     def end(self):
         license_page = self.book.backmatter is not None and self.pos >= self.book.backmatter
         end = (
             Position(len(self.book.sections) - 1)
-            if self.picture
+            if self.picture and not self.picture.key
             else self.layout.end(
                 self.height * self.columns, self.thumbnail_height, include_backmatter=license_page
             )

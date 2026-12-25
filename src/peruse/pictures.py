@@ -49,6 +49,10 @@ class Picture:
     page_step: float = 0
     width_zoom: float = 1
 
+    @property
+    def zoom_limit(self):
+        return max(MAX_ZOOM, 2 * self.width_zoom)
+
     def pan_page(self, direction: int) -> bool:
         """Move one screenful, retaining a few lines of context."""
         before = self.y
@@ -64,7 +68,7 @@ class Picture:
         elif key in {"0", "w"}:
             self.fits_width, self.zoom, self.x, self.y = False, 1, 0.5, 0.5
         elif key in {"+", "=", "-"}:
-            limit = max(MAX_ZOOM, 2 * self.width_zoom)
+            limit = self.zoom_limit
             if key != "-" and self.zoom >= limit:
                 return
             self.fits_width = False
@@ -392,12 +396,16 @@ class Viewer:
             target = self._resolution(picture, w * cw, h * ch)
         else:
             zoom = 1 if picture.fits_width else picture.zoom
-            target = min(4096, max(384, int(w * zoom * 2)))
+            target = max(384, int(min(4096, w * zoom * 2)))
         image = self._load(picture, target)
         fit = min(w * cw / image.width, h * ch / image.height)
         picture.width_zoom = (w * cw / image.width) / fit
         if picture.fits_width:
             picture.zoom = picture.width_zoom
+        else:
+            # Restored zoom depends on the new page aspect ratio. A long
+            # strip can have a perfectly readable fit width well over 12×.
+            picture.zoom = min(picture.zoom, picture.zoom_limit)
         scale = fit * picture.zoom
         x = self.horizontal = _Axis(max(1, round(image.width * scale)), w, cw)
         y = self.vertical = _Axis(max(1, round(image.height * scale)), h, ch)

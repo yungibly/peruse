@@ -974,5 +974,5 @@ class Shelf:
     def again(self, r):
         self.db.set_status(r.item.id, "reading")
         r.item = self.db.get(r.item.id)
-        r.move_to(r.book.start or Position(), True)
+        r.beginning(r.book.start or Position())
         self.app.panel = None

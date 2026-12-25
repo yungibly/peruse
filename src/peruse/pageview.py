@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from sys import float_info
 
-from .pictures import MAX_ZOOM, Picture
+from .pictures import Picture
 
 
 @dataclass
@@ -24,7 +25,8 @@ class PageView:
 
             view.last = Picture(
                 state["index"],
-                zoom=bounded("zoom", 1, MAX_ZOOM, 1),
+                # The viewer applies the page-specific limit once it knows its dimensions.
+                zoom=bounded("zoom", 1, float_info.max, 1),
                 x=bounded("x", 0, 1, 0.5),
                 y=bounded("y", 0, 1, 0.5),
                 fits_width=state.get("width") is True,
@@ -46,7 +48,7 @@ class PageView:
         if old.fits_width:
             page.adjust("w")
         elif old.zoom > 1:
-            page.zoom, page.x, page.y = min(MAX_ZOOM, old.zoom), old.x, 0
+            page.zoom, page.x, page.y = old.zoom, old.x, 0
         return page
 
     def state(self, picture: Picture | None) -> dict:

@@ -413,12 +413,21 @@ class ReadTools:
     def annotate(self, kind):
         r = self.r
         pos, text = r.quote()
-        if r.match and r.select is None:
+        if (index := r.plate_index) is not None:
+            plate = r.plates[index]
+            pos, text = plate.pos, plate.caption
+        elif r.picture and not r.picture.key:
+            pos = Position(r.picture.index)
+            text = f"Page {r.picture.index + 1}"
+            if r.chapter != text:
+                text = f"{r.chapter} · {text}"
+        elif r.match and r.select is None:
             hit = r.results[r.result]
             pos = hit.pos
             text, _ = hit.context(r.book)
+        elif kind == "bookmark":
+            pos = r.focus or r.pos
         if kind == "bookmark":
-            pos = r.match[0] if r.match else r.focus or r.pos
             existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
             if existing:
                 self.db.delete_annotation(existing.id)

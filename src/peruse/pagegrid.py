@@ -35,7 +35,12 @@ class PageGrid(Panel):
             self.index = self.reader.pos.section
             self.count = len(self.reader.book.sections)
         self.origin = self.index
-        self.marked = {mark.pos.section for mark in self.reader.marks if mark.kind == "bookmark"}
+        marks = {mark.pos for mark in self.reader.marks if mark.kind == "bookmark"}
+        self.marked = (
+            {i for i, plate in enumerate(self.plates) if plate.pos in marks}
+            if self.plates
+            else {pos.section for pos in marks}
+        )
         self.columns = self.capacity = 1
         self.digits = ""
         self.frames = OrderedDict()
@@ -47,6 +52,10 @@ class PageGrid(Panel):
             self.app.dismiss()
             return
         if key in {"enter", " "}:
+            if self.digits and not 1 <= int(self.digits) <= self.count:
+                self.app.say(f"Choose a number from 1 to {self.count}")
+                self.digits = ""
+                return
             self.app.dismiss()
             if self.plates:
                 self.reader.show_plate(self.index)
@@ -82,8 +91,11 @@ class PageGrid(Panel):
             # Enter a page number without first opening a prompt.
             if key == "backspace":
                 self.digits = self.digits[:-1]
-            elif 1 <= int(self.digits + key) <= self.count:
+            elif len(self.digits) <= len(str(self.count)):
                 self.digits += key
+            if self.digits and not 1 <= int(self.digits) <= self.count:
+                self.app.say(f"Choose a number from 1 to {self.count}")
+                return
             self.index = int(self.digits) - 1 if self.digits else self.origin
         else:
             self.digits = ""
@@ -123,18 +135,19 @@ class PageGrid(Panel):
         # Only one page in flight. Every redraw replaces the work list, including
         # on resize, so a long jump never has to wait for obsolete rows.
         try:
-            while self.app.running and self.app.panel is self and self.wanted:
-                key = self.wanted[0]
-                try:
-                    frame = await asyncio.to_thread(self._prepare, key)
-                except (BookError, ValueError, OSError, LookupError):
-                    frame = None
-                if key in self.wanted:
-                    self.wanted.remove(key)
-                    self.frames[key] = frame
-                    while len(self.frames) > 36:
-                        self.frames.popitem(last=False)
-                    self.app.changed.set()
+            async with self.app.grid_lock:
+                while self.app.running and self.app.panel is self and self.wanted:
+                    key = self.wanted[0]
+                    try:
+                        frame = await asyncio.to_thread(self._prepare, key)
+                    except (BookError, ValueError, OSError, LookupError):
+                        frame = None
+                    if key in self.wanted:
+                        self.wanted.remove(key)
+                        self.frames[key] = frame
+                        while len(self.frames) > 36:
+                            self.frames.popitem(last=False)
+                        self.app.changed.set()
         finally:
             self.loading = False
 
@@ -207,7 +220,7 @@ class PageGrid(Panel):
             else:
                 self.wanted.append(key)
             label = str(index + 1)
-            if not self.plates and index in self.marked:
+            if index in self.marked:
                 label += "  ◆"
             selected = index == self.index
             label = f"  {label}  " if selected else label
@@ -215,7 +228,7 @@ class PageGrid(Panel):
             out.put(y + height, x + max(0, (width - cells(label)) // 2), label, style, width)
             for line in range(y, y + height + 1):
                 out.target(line, x, width, ("choice", index))
+        self.wanted.sort(key=lambda key: abs(key[0] - self.index))
         if self.wanted and not self.loading:
-            self.wanted.sort(key=lambda key: abs(key[0] - self.index))
             self.loading = True
             self.app.run_task(self._load())
