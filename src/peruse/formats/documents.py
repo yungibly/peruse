@@ -231,6 +231,7 @@ def _djvu(path: Path) -> Book:
         page_toc(count),
         image=lambda key: page(int(key), 1800),
         page=page,
+        fixed_layout=True,
     )
 
 

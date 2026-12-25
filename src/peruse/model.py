@@ -38,9 +38,17 @@ class Block:
 
 
 @dataclass(slots=True)
+class PageLink:
+    href: str
+    # Fractional coordinates in the visible, rotated page.
+    bounds: tuple[float, float, float, float]
+
+
+@dataclass(slots=True)
 class Section:
     title: str
     blocks: list[Block]
+    page_links: list[PageLink] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,3 +82,4 @@ class Book:
     close: Callable[[], None] | None = None
     start: Position | None = None  # first page of the text, after front matter
     backmatter: Position | None = None  # first block of an identified license
+    fixed_layout: bool = False  # a physical page carries information beyond its text

@@ -14,7 +14,7 @@ import pymupdf as mupdf
 from PIL import Image
 from wcwidth import wcswidth
 
-from ..model import Block, Book, BookError, Entry, Metadata, Position, Section, Span
+from ..model import Block, Book, BookError, Entry, Metadata, PageLink, Position, Section, Span
 from .doc_common import Pages, clean, label, page_toc, picture
 
 # MuPDF uses process-wide state. Include metadata and close in the critical section.
@@ -92,7 +92,11 @@ class _Line:
         return self.margin(height), re.sub(r"\d+", "#", label(self.text).casefold())
 
 
-def _lines(page: mupdf.Page, targets: dict[str, Position] | None = None) -> list[_Line]:
+def _lines(
+    page: mupdf.Page,
+    targets: dict[str, Position] | None = None,
+    page_links: list[PageLink] | None = None,
+) -> list[_Line]:
     # Omitting image bytes here is important on scans. Pixels are requested only
     # for the current page, and only when the caller wants to display them.
     data = page.get_text("dict", flags=_FLAGS)
@@ -108,6 +112,18 @@ def _lines(page: mupdf.Page, targets: dict[str, Position] | None = None) -> list
                 elif not uri.startswith(("http://", "https://", "mailto:")):
                     continue
                 links.append((link["from"] * page.derotation_matrix, uri))
+                if page_links is not None and not (rect := link["from"] & page.rect).is_empty:
+                    page_links.append(
+                        PageLink(
+                            uri,
+                            (
+                                rect.x0 / page.rect.width,
+                                rect.y0 / page.rect.height,
+                                rect.x1 / page.rect.width,
+                                rect.y1 / page.rect.height,
+                            ),
+                        )
+                    )
 
     lines = []
     for group, block in enumerate(data["blocks"]):
@@ -460,11 +476,12 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                     if doc.is_closed:
                         raise BookError("This document has been closed.")
                     title = headings.get(index, f"Page {index + 1}")
+                    fallback = picture(index, title)
                     try:
                         p = doc[index]
-                        lines = _lines(p, targets)
+                        lines = _lines(p, targets, fallback.page_links)
                         if not lines:
-                            return picture(index, title)
+                            return fallback
                         width, height = p.cropbox.width, p.cropbox.height
                         if (
                             repeated is None
@@ -479,17 +496,18 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                         if scan and (
                             len(text.strip()) < 8 or all(line.margin(height) for line in prose)
                         ):
-                            return picture(index, title)
+                            return fallback
                         if not prose and any(not _PAGE_NO.fullmatch(line.text) for line in lines):
                             prose = lines
                         if prose and text.count("\ufffd") <= len(text) * 0.25:
                             return Section(
                                 title,
                                 _reflow(prose + figures, width, height, index, notes, targets),
+                                fallback.page_links,
                             )
                     except (ValueError, RuntimeError, OverflowError):
                         pass  # A damaged text layer can still have a usable page.
-                    return picture(index, title)
+                    return fallback
 
             def page(index: int, width: int, clip=None) -> Image.Image:
                 with _access():
@@ -531,6 +549,7 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                 image=image,
                 page=page,
                 close=close,
+                fixed_layout=not mobi,
             )
         except BaseException:
             doc.close()
