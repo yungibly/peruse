@@ -38,6 +38,15 @@ class Link:
     source: Position | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _Place:
+    pos: Position
+    picture: Picture | None
+    explicit_page: bool
+    focus: Position | None
+    focus_origin: Position | None
+
+
 @dataclass
 class Preferences:
     width: int = 68
@@ -85,8 +94,8 @@ class Reading:
         self.after: Position | None = self.pos
         self.visited: list[tuple[Position, Position]] = []
         self._stops: dict[Position, tuple[Position, ...]] = {}
-        self.back: list[Position] = []
-        self.forward: list[Position] = []
+        self.back: list[_Place] = []
+        self.forward: list[_Place] = []
         self.picture: Picture | None = None
         self.explicit_page = False
         self.viewer = Viewer(book)
@@ -147,6 +156,25 @@ class Reading:
     def chapter_at(self, pos: Position) -> int:
         return max(0, bisect_right(self.entries, pos) - 1)
 
+    def chapter_title(self, index):
+        """Tidy navigational labels without rewriting the book itself."""
+        entry = self.toc[index]
+        title = entry.title.strip()
+        if match := regex.fullmatch(r"chapter\s*([ivxlcdm]+|\d+)\.?", title, regex.I):
+            return "Chapter " + match[1].upper()
+        if (
+            self.book.start
+            and entry.pos < self.book.start
+            and regex.sub(r"\W", "", title.casefold())
+            == regex.sub(r"\W", "", self.book.meta.title.casefold())
+        ):
+            return "Front matter"
+        if title.upper().startswith("THE FULL PROJECT GUTENBERG") and "LICENSE" in title.upper():
+            return "Project Gutenberg license"
+        if title.isupper() and title.casefold().rstrip(".") == self.book.meta.title.casefold():
+            return self.book.meta.title
+        return title
+
     @property
     def chapter(self) -> str:
         if self.pos < self.entries[0] or (
@@ -155,13 +183,13 @@ class Reading:
             return self.book.meta.title
         index = self.chapter_at(self.pos)
         current = self.toc[index]
-        title = current.title or self.book.meta.title
+        title = self.chapter_title(index) or self.book.meta.title
         if self.book.page and regex.fullmatch(r"Page \d+", title):
             return self.book.sections[self.pos.section].title
         if current.depth and regex.fullmatch(r"chapter\s+\w+[.:]?", title, regex.I):
             for i in range(index - 1, -1, -1):
                 if self.toc[i].depth < current.depth:
-                    return f"{self.toc[i].title} · {title}"
+                    return f"{self.chapter_title(i)} · {title}"
         return title
 
     def _auto_page(self):
@@ -170,12 +198,22 @@ class Reading:
             if blocks and all(b.kind == "image" for b in blocks):
                 self.picture = Picture(self.pos.section)
 
+    @property
+    def resume_pos(self) -> Position:
+        """Save the passage being read, even when the page has stayed still."""
+        return self.focus if self.focus is not None and not self.picture else self.pos
+
+    def _place(self) -> _Place:
+        return _Place(self.pos, self.picture, self.explicit_page, self.focus, self._focus_origin)
+
     def move_to(self, pos: Position, jump=False, *, text=False):
         pos = self.layout.clamp(pos)
-        if jump and pos != self.pos:
-            self.back = (self.back + [self.pos])[-100:]
+        # A search at the same position still begins a new excursion.
+        # Later matches reuse this origin and may switch out of page view.
+        if jump and (pos != self.pos or pos != self.resume_pos or text):
+            self.back = (self.back + [self._place()])[-100:]
             self.forward.clear()
-        if jump:
+        if jump or text:
             self._clear_pages()
         self.pos = pos
         self._focus_origin = None
@@ -197,9 +235,12 @@ class Reading:
         src, dst = (self.back, self.forward) if undo else (self.forward, self.back)
         if not src:
             return False
-        dst.append(self.pos)
+        dst.append(self._place())
+        place = src.pop()
         self._clear_pages()
-        self.move_to(src.pop())
+        self.move_to(place.pos)
+        self.picture, self.explicit_page = place.picture, place.explicit_page
+        self.focus, self._focus_origin = place.focus, place.focus_origin
         return True
 
     def _clear_pages(self):
@@ -247,6 +288,7 @@ class Reading:
         self.move_to(self.layout.move(self.pos, count))
 
     def toggle_focus(self):
+        previous = self.resume_pos
         if self.focus is not None:
             self.focus = None
             self._focus_origin = None
@@ -254,6 +296,8 @@ class Reading:
             self.automatic = False
             self.focus = self.pos
             self._focused_passage()
+        if self.resume_pos != previous:
+            self.dirty = True
 
     def _focused_passage(self) -> tuple[Position, Position] | None:
         if self.focus is None or not self.rows or self.select is not None:
@@ -273,6 +317,7 @@ class Reading:
         index = bisect_right(starts, self.focus) - 1 + direction
         if 0 <= index < len(starts):
             self.focus = starts[index]
+            self.dirty = True
             return True
         previous = self.pos
         if not self.turn(direction):
@@ -617,13 +662,13 @@ class Reading:
                 self.draw(out, preview_footer=preview_footer)
                 return
         elif (
-            resized
-            and self.focus
+            self.focus
+            and self.pos != self.focus
             and self.select is None
             and self.after
             and self.focus >= self.after
         ):
-            # A shorter window may push the active paragraph past the fold.
+            # A resize or a jump back can place the focus below the fold.
             self._focus_origin, self.pos = self.pos, self.focus
             self.dirty = True
             self.draw(out, preview_footer=preview_footer)

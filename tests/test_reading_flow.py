@@ -13,6 +13,7 @@ from peruse.formats import ebooks
 from peruse.layout import Layout, cells, wrap
 from peruse.library import Item, Library, Progress
 from peruse.model import Block, Book, Entry, Metadata, Position, Section
+from peruse.pictures import Picture
 from peruse.reading import Preferences, Reading
 from peruse.screen import Screen
 
@@ -280,6 +281,85 @@ def test_focus_splits_long_prose_within_a_line_without_reflow():
     assert reader.focus == Position(0, 0, len(first) + 1)
     active = [p.text for line in focused.lines[:-1] for p in line if "muted" not in p.style]
     assert "".join(active).strip() == second
+
+
+def test_focus_history_restores_the_active_passage_and_adapts_to_a_shorter_window():
+    blocks = [Block(f"Paragraph {i}") for i in range(30)]
+    book = Book(Metadata("Title"), [Section("Title", blocks)])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.toggle_focus()
+    for _ in range(6):
+        reader.step_focus(1)
+    reader.draw(first := Screen(80, 24))
+    assert reader.focus == Position(0, 6)
+    reader.move_to(Position(0, 18), True, text=True)
+    reader.draw(Screen(80, 24))
+    assert reader.step_focus(1)
+    assert reader.jump_history(True)
+    reader.draw(back := Screen(80, 24))
+    assert back.lines == first.lines
+    assert reader.jump_history(False)
+    reader.draw(Screen(40, 8))
+    assert reader.focus == Position(0, 19)
+    assert reader.jump_history(True)
+    reader.draw(narrow := Screen(40, 8))
+    assert reader.focus == Position(0, 6) and "Paragraph 6" in narrow.text()
+    reader.draw(full := Screen(80, 24))
+    assert full.lines == first.lines
+
+
+def test_resume_position_saves_focus_without_enabling_the_mode_for_another_session():
+    blocks = [Block("Heading", "h1"), Block("First"), Block("Second")]
+    book = Book(Metadata("Title"), [Section("Title", blocks)])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.toggle_focus()
+    reader.dirty = False
+    reader.step_focus(1)
+    assert reader.dirty and reader.resume_pos == Position(0, 2) and reader.pos == Position()
+    reopened = replace(reader.item, opened=1, status="reading", pos=reader.resume_pos)
+    resumed = Reading(book, reopened, Preferences(), [])
+    resumed.draw(Screen(80, 24))
+    assert resumed.rows[0].text == "Second" and resumed.focus is None
+    reader.dirty = False
+    reader.toggle_focus()
+    assert reader.dirty and reader.resume_pos == reader.pos
+
+
+def test_jump_to_text_on_same_page_remembers_explicit_picture_and_pan():
+    book = Book(Metadata("Title"), [Section("Page 1", [Block("Searchable text")])])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.explicit_page = True
+    reader.picture = Picture(0)
+    reader.picture.adjust("w")
+    reader.picture.adjust("down")
+    pan = reader.picture.y
+    reader.move_to(Position(), jump=True, text=True)
+    assert not reader.picture and not reader.explicit_page
+    assert reader.jump_history(True)
+    assert reader.explicit_page and reader.picture.fits_width and reader.picture.y == pan
+    assert reader.jump_history(False)
+    assert not reader.picture and not reader.explicit_page
+
+
+def test_navigation_labels_are_tidy_without_changing_the_original_text():
+    titles = ["PRIDE. and PREJUDICE", "CHAPTER IX.", "THE FULL PROJECT GUTENBERG™ LICENSE"]
+    book = Book(
+        Metadata("Pride and Prejudice"),
+        [Section("Story", [Block(title, "h2") for title in titles])],
+        [Entry(title, Position(0, i)) for i, title in enumerate(titles)],
+        start=Position(0, 1),
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    assert [reader.chapter_title(i) for i in range(3)] == [
+        "Front matter",
+        "Chapter IX",
+        "Project Gutenberg license",
+    ]
+    assert reader.chapter == "Chapter IX" and [entry.title for entry in reader.toc] == titles
+    reader.draw(page := Screen(80, 24))
+    assert "CHAPTER IX." in page.text()
 
 
 def test_illustration_captions_remain_searchable_but_distinct_from_dialogue(tmp_path):
