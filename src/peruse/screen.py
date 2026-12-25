@@ -210,7 +210,7 @@ class Renderer:
     def __init__(self):
         self.old: list[str] = []
         self.size = None
-        self.graphics: dict[int, Graphic] = {}
+        self.iterm: set[Graphic] = set()
         self.kitty = kitty.Kitty()
 
     def delete_graphics(self, keep: dict[int, Graphic] | None = None) -> str:
@@ -219,18 +219,17 @@ class Renderer:
     def diff(self, screen: Screen, *, overlay: bool = False) -> str:
         refresh = self.size is None  # initial paint or explicit Ctrl+L
         size = screen.w, screen.h, screen.theme
-        redraw = size != self.size
+        # iTerm2 embeds pictures in the cell grid. Clear stale placements on
+        # removal or movement. New thumbnails can arrive in any order and
+        # renumber earlier ones, so match by pixels and position.
+        iterm = {g for g in screen.graphics.values() if g.method == "iterm"}
+        redraw = size != self.size or not self.iterm.issubset(iterm)
         chunks = [ESC + "?25l"]
-        # iTerm2 images are part of the cell grid. Kitty placements can be
-        # removed independently, without clearing the whole screen on each pan.
-        iterm = any(g.method == "iterm" for g in self.graphics.values())
-        if iterm and self.graphics != screen.graphics:
-            redraw = True
         self.size = size
         if redraw:
             # CSI 2 J can discard images. On resize repaint all text rows
             # and re-place the existing PNGs instead.
-            if refresh or iterm or not self.kitty.images:
+            if refresh or self.iterm or not self.kitty.images:
                 chunks.extend((ansi("", screen.theme, screen.plain), ESC + "2J"))
             self.old = []
         lines = [screen.render(i) for i in range(screen.h)]
@@ -246,10 +245,10 @@ class Renderer:
             if image.method != "iterm":
                 continue
             rows = slice(image.y, image.y + image.height)
-            if redraw or self.graphics.get(i) != image or self.old[rows] != lines[rows]:
+            if redraw or image not in self.iterm or self.old[rows] != lines[rows]:
                 chunks.append(image.render(i))
         self.old = lines
-        self.graphics = screen.graphics.copy()
+        self.iterm = iterm
         if screen.cursor:
             y, x = screen.cursor
             chunks.append(f"{ESC}{y + 1};{min(screen.w, x + 1)}H{ESC}?25h")
