@@ -556,6 +556,132 @@ def test_gutenberg_backlinks_printed_notes_and_formatted_link_labels():
     assert not blocks[5].spans
 
 
+def _illustrated_epub(path, body, navigation=""):
+    with ZipFile(path, "w") as archive:
+        archive.writestr(
+            "package.opf",
+            """<package><metadata><title>Tides</title></metadata><manifest>
+            <item id="text" href="text.xhtml" media-type="application/xhtml+xml"/>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            </manifest><spine><itemref idref="text"/></spine></package>""",
+        )
+        archive.writestr(
+            "text.xhtml",
+            '<header id="pg-header"><h2>The Project Gutenberg eBook of Tides</h2></header>'
+            f'<h2 id="one">Chapter I.</h2>{body}'
+            '<footer id="pg-footer"><p>*** END OF THE PROJECT GUTENBERG EBOOK TIDES ***</p></footer>',
+        )
+        archive.writestr(
+            "nav.xhtml",
+            f'<nav epub:type="toc"><a href="text.xhtml#one">Chapter I.</a>{navigation}</nav>',
+        )
+        archive.writestr("art.png", _picture())
+    return ebooks.open_book(path)
+
+
+def test_omitted_plates_remain_searchable_and_linked_outside_the_narrative(tmp_path):
+    import threading
+
+    from peruse.find import find
+    from peruse.layout import Layout
+    from peruse.library_progress import Progress
+
+    book = _illustrated_epub(
+        tmp_path / "tides.epub",
+        """<p>The tide turned.</p>
+        <div role="figure"><span id="img_print.jpg"></span><div class="caption" id="legend">
+          <p>High <span class="x-ebookmaker-pageno" id="page_7">7</span>water<br/></p>
+          <p>[<i>Copyright 1894 by the artist.</i>]</p>
+        </div></div>
+        <p id="resume">The boat returned.</p>
+        <h2 id="two"><span id="img_port.png"></span><br/>
+          <span class="caption">In port.</span><br/><br/>Chapter II.</h2>
+        <p>The sun rose.</p>""",
+        '<a href="text.xhtml#two">In port. Chapter II.</a>',
+    )
+    try:
+        appendix = book.toc[-1]
+        assert appendix == Entry("Illustration captions", Position(1))
+        assert book.toc[1] == Entry("Chapter II.", Position(0, 6))
+        assert book.backmatter == Position(0, 8)
+        assert Progress(book).position(1) == Position(0, 7, len("The sun rose."))
+        layout = Layout(book, 60)
+        page = layout.page(book.start, 24)
+        assert [r.text for r in page.rows if r] == [
+            "Chapter I.",
+            "The tide turned.",
+            "The boat returned.",
+            "Chapter II.",
+            "The sun rose.",
+        ]
+        assert page.after is None
+        resume = book.targets["text.xhtml#resume"]
+        assert resume == Position(0, 5)  # Existing highlights keep their source positions.
+        assert layout.move(Position(0, 2), 1) == resume
+        assert layout.move(resume, -1) == Position(0, 2)
+        assert layout.clamp(book.targets["text.xhtml#page_7"]) == resume
+        assert book.targets["text.xhtml#page_7"].offset == 0
+        caption = book.targets["text.xhtml#legend"]
+        assert caption == book.targets["text.xhtml#img_print.jpg"]
+        assert caption == find(book, "high water", False, threading.Event())[0].pos
+        assert "Copyright 1894" in layout.block(caption).text
+        assert layout.clamp(book.targets[layout.block(caption).spans[0].href]) == resume
+        assert layout.block(book.targets["text.xhtml#img_port.png"]).text == "In port."
+    finally:
+        book.close()
+
+
+def test_real_art_alt_text_and_linked_captions_stay_in_place(tmp_path):
+    book = _illustrated_epub(
+        tmp_path / "tides.epub",
+        """<p><span id="img_initial.png">H</span>ello.</p>
+        <div role="figure"><span id="img_full.png"></span><img src="art.png" alt="A boat"/>
+          <div class="caption" id="ship">The voyage.</div></div>
+        <div role="figure"><span id="img_empty.png"></span>
+          <div class="caption"><a href="#one">Return.</a></div></div>
+        <div role="figure"><span id="img_desc.png">A lamp</span>
+          <div class="caption">The lighthouse.</div></div>""",
+    )
+    try:
+        assert len(book.sections) == 1
+        blocks = book.sections[0].blocks
+        assert [b.text for b in blocks[2:-1]] == [
+            "Hello.",
+            "A boat",
+            "The voyage.",
+            "Return.",
+            "A lamp",
+            "The lighthouse.",
+        ]
+        assert book.image(blocks[3].image).size == (9, 7)
+        assert blocks[5].spans[0].href == "text.xhtml#one"
+    finally:
+        book.close()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_closing_illustrations_have_one_contents_entry_and_keep_their_captions(tmp_path, indexed):
+    plates = "".join(
+        f'<hr/><img id="plate{i}" src="art.png" alt="Plate {i}"/>'
+        f'<table data-summary="Caption"><tr><td>Seascape {i}</td></tr></table>'
+        for i in range(3)
+    )
+    book = _illustrated_epub(
+        tmp_path / "tides.epub",
+        "<p>The last line.</p>" + plates,
+        '<a href="text.xhtml#plate0">Engravings</a>' if indexed else "",
+    )
+    try:
+        assert len(book.toc) == 2
+        entry = book.toc[-1]
+        assert entry.title == ("Engravings" if indexed else "Illustrations")
+        assert entry.pos == book.targets["text.xhtml#plate0"] < book.backmatter
+        caption = book.sections[0].blocks[entry.pos.block + 1]
+        assert caption.kind == "caption" and caption.text == "Seascape 0"
+    finally:
+        book.close()
+
+
 @pytest.mark.parametrize("suffix", [".txt.xz", ".html.gz", ".md.bz2", ".mkdn"])
 def test_compressed_standalone_documents(tmp_path, suffix):
     import lzma
