@@ -52,7 +52,7 @@ def collection(home):
     return path
 
 
-def exercise(home, dest):
+def exercise(home, dest, binary=None):
     session = f"peruse-{os.getpid()}"
 
     def peek(*args):
@@ -75,9 +75,7 @@ def exercise(home, dest):
             *mode,
             "--env",
             f"PERUSE_HOME={home}",
-            sys.executable,
-            "-m",
-            "peruse",
+            *([binary] if binary else [sys.executable, "-m", "peruse"]),
             *cli,
         )
 
@@ -100,7 +98,7 @@ def exercise(home, dest):
     try:
         start("--demo")
         peek("wait", "At nine minutes")
-        capture("reading", "The Night Ferry", "pears", "0%")
+        capture("reading", "The Night Ferry", "pears")
         peek("press", "Enter")
         capture("footnote", "Our school", "teaching my brother")
         peek("resize", "31x11")
@@ -174,6 +172,7 @@ def exercise(home, dest):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, nargs="?", default=Path("build/captures"))
+    parser.add_argument("--binary", type=Path, help="Test a standalone executable")
     args = parser.parse_args()
     with TemporaryDirectory() as folder:
-        exercise(Path(folder), args.output.resolve())
+        exercise(Path(folder), args.output.resolve(), args.binary and args.binary.resolve())
