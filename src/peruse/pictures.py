@@ -4,39 +4,35 @@ from __future__ import annotations
 
 import base64
 import io
-import os
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import product
+from math import ceil, sqrt
 
 from PIL import Image, ImageOps
 
+from .graphics import PIXEL_PROTOCOLS, cell_size, protocol, supports_images
 from .model import Book, BookError
 from .screen import Graphic, Piece, Screen, color_depth
 
-PIXEL_PROTOCOLS = {"kitty", "iterm"}
+__all__ = [
+    "MAX_ZOOM",
+    "PIXEL_PROTOCOLS",
+    "Picture",
+    "Viewer",
+    "prepare_thumbnail",
+    "protocol",
+    "supports_images",
+]
+
+MAX_ZOOM = 12
+# Limit both memory on the terminal and the cost of transmitting an image.
+_MAX_PIXELS = 4_000_000
+_MAX_SIDE = 8192
 
 
-def protocol() -> str:
-    requested = os.getenv("PERUSE_GRAPHICS", "auto").lower()
-    if requested in {"ansi", "kitty", "iterm", "mono"}:
-        return requested
-    if "NO_COLOR" in os.environ:
-        return "mono"
-    if not (os.getenv("TMUX") or os.getenv("STY")):
-        if (
-            os.getenv("KITTY_WINDOW_ID")
-            or os.getenv("TERM") in {"xterm-kitty", "xterm-ghostty"}
-            or os.getenv("TERM_PROGRAM") in {"ghostty", "WezTerm"}
-        ):
-            return "kitty"
-        if os.getenv("TERM_PROGRAM") == "iTerm.app":
-            return "iterm"
-    return "ansi" if color_depth() else "mono"
-
-
-def supports_images() -> bool:
-    return protocol() in PIXEL_PROTOCOLS
+def _unit(value: float) -> float:
+    return min(1.0, max(0.0, value))
 
 
 @dataclass
@@ -49,28 +45,41 @@ class Picture:
     fits_width: bool = False
     step_x: float = 0.2
     step_y: float = 0.2
+    night: bool = False
+    page_step: float = 0
+    width_zoom: float = 1
+
+    def pan_page(self, direction: int) -> bool:
+        """Move one screenful, retaining a few lines of context."""
+        before = self.y
+        self.y = _unit(self.y + direction * self.page_step)
+        return abs(self.y - before) > 1e-9
 
     def adjust(self, key: str):
-        if key == "w" and not self.fits_width:
+        if key == "D":
+            self.night = not self.night
+        elif key == "w" and not self.fits_width:
             self.fits_width, self.x, self.y = True, 0.5, 0.0
+            self.zoom = self.width_zoom
         elif key in {"0", "w"}:
             self.fits_width, self.zoom, self.x, self.y = False, 1, 0.5, 0.5
         elif key in {"+", "=", "-"}:
-            if key != "-" and self.zoom >= 8:
+            limit = max(MAX_ZOOM, 2 * self.width_zoom)
+            if key != "-" and self.zoom >= limit:
                 return
             self.fits_width = False
             if key == "-":
-                self.zoom = max(1, self.zoom / 1.4)
+                self.zoom = max(1, self.zoom / 1.25)
             else:
-                self.zoom = min(8, self.zoom * 1.4)
+                self.zoom = min(limit, self.zoom * 1.25)
             if self.zoom <= 1 + 1e-6:
                 self.adjust("0")
         elif key in {"left", "h", "right", "l"}:
             delta = -self.step_x if key in {"h", "left"} else self.step_x
-            self.x = min(1, max(0, self.x + delta))
+            self.x = _unit(self.x + delta)
         elif key in {"up", "k", "down", "j"}:
             delta = -self.step_y if key in {"k", "up"} else self.step_y
-            self.y = min(1, max(0, self.y + delta))
+            self.y = _unit(self.y + delta)
 
 
 @lru_cache(maxsize=2)
@@ -148,27 +157,103 @@ class _Frame:
     data: str
     rows: list[str]
 
-    def place(self, out: Screen, x: int, y: int):
+    def place(self, out: Screen, x: int, y: int, source=None):
         if self.data:
-            out.place(Graphic(x, y, self.width, self.height, self.method, self.data))
+            out.place(Graphic(x, y, self.width, self.height, self.method, self.data, source))
         for i, text in enumerate(self.rows):
             out.lines[y + i].append(Piece(x, text, "", self.width, raw=True))
 
 
-def _render(image: Image.Image, method: str, width: int, height: int) -> _Frame:
-    if method in PIXEL_PROTOCOLS:
-        # Do not thumbnail in place. Some loaders reuse the source when the
-        # reader opens the same illustration at full size.
-        scale = min(width * 14 / image.width, height * 28 / image.height)
-        if scale < 1:
-            size = max(1, round(image.width * scale)), max(1, round(image.height * scale))
-            image = image.resize(size, Image.Resampling.LANCZOS, reducing_gap=2)
-        buf = io.BytesIO()
-        _rgb(image).save(buf, format="PNG", compress_level=2)
-        data = base64.b64encode(buf.getbuffer()).decode("ascii")
-        return _Frame(width, height, method, data, [])
-    sample = _rgb(image).resize((width, 2 * height), Image.Resampling.LANCZOS)
-    return _Frame(width, height, method, "", _blocks(sample, method))
+@dataclass(frozen=True, slots=True)
+class _Axis:
+    """One dimension of a page in display pixels, before viewport clipping."""
+
+    size: int
+    cells: int
+    cell: int
+
+    @property
+    def span(self) -> int:
+        return min(self.cells, ceil(self.size / self.cell))
+
+    @property
+    def visible(self) -> int:
+        return min(self.size, self.cells * self.cell)
+
+    @property
+    def overflow(self) -> int:
+        return self.size - self.visible
+
+    @property
+    def step(self) -> float:
+        return min(1, 0.15 * self.visible / self.overflow) if self.overflow else 0.2
+
+    def drag(self, position: float, delta: int) -> float:
+        if not self.overflow:
+            return position
+        return _unit((round(position * self.overflow) - delta * self.cell) / self.overflow)
+
+    def anchored(self, position: float, pointer: int, ratio: float) -> float:
+        """Keep the same page point under the cursor as magnification changes."""
+        extent = round(self.size * ratio) - self.cells * self.cell
+        if extent <= 0:
+            return 0.5
+        offset = (pointer + 0.5 - self.span / 2) * self.cell
+        point = round(position * self.overflow) + self.visible / 2 + offset
+        return _unit((point * ratio - self.cells * self.cell / 2 - offset) / extent)
+
+
+def _night(image: Image.Image) -> Image.Image:
+    # Reverse luminance from charcoal to off-white while retaining chroma.
+    y = [round(234 - 0.84 * value) for value in range(256)]
+    return image.convert("YCbCr").point(y + list(range(256)) * 2).convert("RGB")
+
+
+def _render(
+    image: Image.Image, method: str, x: _Axis, y: _Axis, *, night=False, box=None
+) -> _Frame:
+    width, height = x.span, y.span
+    if method not in PIXEL_PROTOCOLS:
+        sample = image.resize((width, 2 * height), Image.Resampling.LANCZOS, box=box)
+        return _Frame(
+            width, height, method, "", _blocks(_night(sample) if night else sample, method)
+        )
+
+    # A Kitty source rectangle can move across a single cached page. iTerm,
+    # very large pages and extreme zooms only need the visible pixels.
+    w, h = (x.visible, y.visible) if box else (x.size, y.size)
+    pw, ph = max(w, width * x.cell), max(h, height * y.cell)
+    scale = min(1, sqrt(_MAX_PIXELS / (pw * ph)), _MAX_SIDE / max(pw, ph))
+    size = max(1, int(w * scale)), max(1, int(h * scale))
+    if box or size != image.size:
+        image = image.resize(size, Image.Resampling.LANCZOS, box=box, reducing_gap=2)
+    if night:
+        image = _night(image)
+    # A partial terminal cell needs transparent padding instead of stretching
+    # a narrow plate or shrinking the page by a whole row.
+    canvas = max(1, int(pw * scale)), max(1, int(ph * scale))
+    if size != canvas:
+        padded = Image.new("RGBA", canvas)
+        padded.paste(image, ((canvas[0] - size[0]) // 2, (canvas[1] - size[1]) // 2))
+        image = padded
+    buf = io.BytesIO()
+    image.save(buf, format="PNG", compress_level=2)
+    data = base64.b64encode(buf.getbuffer()).decode("ascii")
+    return _Frame(width, height, method, data, [])
+
+
+def prepare_thumbnail(
+    image: Image.Image, width: int, height: int, method: str, *, enlarge=True
+) -> _Frame:
+    """Prepare a reusable image for a box measured in terminal cells."""
+    cw, ch = cell_size()
+    scale = min(width * cw / image.width, height * ch / image.height)
+    if not enlarge:
+        # Keep small inline ornaments at their intrinsic size.
+        scale = min(scale, 1)
+    x = _Axis(max(1, round(image.width * scale)), width, cw)
+    y = _Axis(max(1, round(image.height * scale)), height, ch)
+    return _render(_rgb(image), method, x, y)
 
 
 class Viewer:
@@ -177,32 +262,27 @@ class Viewer:
     def __init__(self, book: Book):
         self.book = book
         self.key = self.view = None
+        self.can_pan_x = self.can_pan_y = self.can_fit_width = False
         self.image: Image.Image | None = None
         self.preview = lru_cache(maxsize=24)(partial(self._preview, book.image))
 
     @staticmethod
-    def _preview(fetch, key: str, w: int, h: int, method: str) -> _Frame | None:
+    def _preview(
+        fetch, key: str, w: int, h: int, method: str, _cell: tuple[int, int]
+    ) -> _Frame | None:
         if not fetch:
             return None
         try:
-            image = fetch(key)
-            scale = min(w / image.width, h * 2 / image.height)
-            if method in PIXEL_PROTOCOLS:
-                # Avoid blowing small ornaments up to fill the column.
-                scale = min(scale, 1 / 10)
-            return _render(
-                image,
-                method,
-                max(1, round(image.width * scale)),
-                max(1, round(image.height * scale / 2)),
-            )
+            return prepare_thumbnail(fetch(key), w, h, method, enlarge=False)
         except (BookError, OSError, ValueError, KeyError):
             # Opening the illustration gives the full diagnostic.
             return None
 
     def thumbnail(self, out: Screen, key: str, x: int, y: int, w: int, h: int, action):
+        if min(y, w, h) <= 0:
+            return
         method = protocol()
-        frame = self.preview(key, min(w, 54), h, method)
+        frame = self.preview(key, w, min(y, h), method, cell_size())
         if not frame:
             return
         left = x + (w - frame.width) // 2
@@ -241,51 +321,90 @@ class Viewer:
                 pairs.append(("← →", "turn"))
         return pairs
 
-    def draw(self, out: Screen, picture: Picture):
-        method = protocol()
-        w, h = max(1, out.w - 2), max(1, out.h - 1)
-        # Render enough detail for the visible crop without repeatedly
-        # decoding large scans on every movement or terminal resize.
-        zoom = 1 if picture.fits_width else picture.zoom
-        if method in PIXEL_PROTOCOLS:
-            target = max(1400, int(w * 12 * max(1, zoom / 2)))
-        else:
-            target = max(384, int(w * zoom * 2))
-        key = picture.index, picture.key, min(3600, target) if not picture.key else 0
+    def drag(self, picture: Picture, dx: int, dy: int):
+        """Move the paper by the pointer's signed displacement in cells."""
+        if self.view:
+            picture.x = self.horizontal.drag(picture.x, dx)
+            picture.y = self.vertical.drag(picture.y, dy)
+
+    def zoom_at(self, picture: Picture, key: str, x: int, y: int):
+        before = picture.zoom
+        picture.adjust(key)
+        if self.view and picture.zoom > 1 and before != picture.zoom:
+            ratio = picture.zoom / before
+            picture.x = self.horizontal.anchored(picture.x, x - self.x, ratio)
+            picture.y = self.vertical.anchored(picture.y, y - self.y, ratio)
+
+    def _load(self, picture: Picture, target: int) -> Image.Image:
+        key = picture.index, picture.key, target if not picture.key else 0
         if self.key != key:
             if picture.key and self.book.image:
                 image = self.book.image(picture.key)
             elif self.book.page:
-                image = self.book.page(picture.index, key[2])
+                image = self.book.page(picture.index, target)
             else:
                 raise BookError("No image available here.")
             ImageOps.exif_transpose(image, in_place=True)
             self.image = _rgb(image)
             self.key, self.view = key, None
-
         assert self.image is not None
-        image = self.image
-        fit = min(w / image.width, 2 * h / image.height)
+        return self.image
+
+    def _resolution(self, picture: Picture, width: int, height: int) -> int:
+        # Supersample vector pages in a few resolution bands. Zoom is relative
+        # to the whole page, which can be much narrower than the screen.
+        zoom = 1 if picture.fits_width else picture.zoom
+        fit_width = width
+        cached = 0
+        if self.image is not None and self.key[:2] == (picture.index, picture.key):
+            cached = self.key[2]
+            if self.image.width < cached:
+                return cached  # A raster page already at its intrinsic size.
+            fit_width = min(width, height * self.image.width / self.image.height)
+        wanted = 1.25 * max(width, fit_width * zoom)
+        target = next((n for n in (1536, 2048, 3072) if n >= wanted), 4096)
+        return max(target, cached) if zoom > 1 else target
+
+    def draw(self, out: Screen, picture: Picture, *, footer=True):
+        method = protocol()
+        w, h = max(1, out.w - 2), max(1, out.h - int(footer))
+        cw, ch = cell_size()
+        if method in PIXEL_PROTOCOLS:
+            target = self._resolution(picture, w * cw, h * ch)
+        else:
+            zoom = 1 if picture.fits_width else picture.zoom
+            target = min(4096, max(384, int(w * zoom * 2)))
+        image = self._load(picture, target)
+        fit = min(w * cw / image.width, h * ch / image.height)
+        picture.width_zoom = (w * cw / image.width) / fit
         if picture.fits_width:
-            picture.zoom = (w / image.width) / fit
+            picture.zoom = picture.width_zoom
         scale = fit * picture.zoom
-        cw = max(1, min(image.width, round(w / scale)))
-        ch = max(1, min(image.height, round(2 * h / scale)))
-        self.can_pan_x, self.can_pan_y = cw < image.width, ch < image.height
-        self.can_fit_width = fit < w / image.width
-        # Proportional steps must never skip whole panels in a tall strip.
-        picture.step_x = min(0.2, 0.3 * cw / max(1, image.width - cw))
-        picture.step_y = min(0.2, 0.3 * ch / max(1, image.height - ch))
-        left = round((image.width - cw) * picture.x)
-        top = round((image.height - ch) * picture.y)
-        tag = (w, h, method, left, top, cw, ch, scale)
+        x = self.horizontal = _Axis(max(1, round(image.width * scale)), w, cw)
+        y = self.vertical = _Axis(max(1, round(image.height * scale)), h, ch)
+        self.can_pan_x, self.can_pan_y = x.overflow > 0, y.overflow > 0
+        self.can_fit_width = picture.width_zoom > 1
+        picture.step_x, picture.step_y = x.step, y.step
+        picture.page_step = min(1, 0.85 * y.visible / y.overflow) if y.overflow else 0
+
+        box = source = None
+        if x.overflow or y.overflow:
+            left, top = round(x.overflow * picture.x), round(y.overflow * picture.y)
+            pw, ph = max(x.size, x.span * cw), max(y.size, y.span * ch)
+            if method == "kitty" and pw * ph <= _MAX_PIXELS and max(pw, ph) <= _MAX_SIDE:
+                source = (left, top, x.span * cw, y.span * ch)
+            else:
+                # Sample directly from the decoded original. A webcomic at
+                # fit width may be hundreds of screens tall.
+                box = (
+                    left * image.width / x.size,
+                    top * image.height / y.size,
+                    (left + x.visible) * image.width / x.size,
+                    (top + y.visible) * image.height / y.size,
+                )
+        tag = (method, x, y, picture.night, box)
         if tag != self.view:
-            crop = image
-            if self.can_pan_x or self.can_pan_y:
-                crop = image.crop((left, top, left + cw, top + ch))
-            width = min(w, max(1, round(cw * scale)))
-            height = min(h, max(1, round(ch * scale / 2)))
-            self.x, self.y = (out.w - width) // 2, (h - height) // 2
-            self.frame = _render(crop, method, width, height)
+            self.x, self.y = (out.w - x.span) // 2, (h - y.span) // 2
+            self.frame = _render(image, method, x, y, night=picture.night, box=box)
             self.view = tag
-        self.frame.place(out, self.x, self.y)
+        self.frame.place(out, self.x, self.y, source)
