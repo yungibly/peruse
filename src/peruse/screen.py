@@ -5,12 +5,16 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from secrets import randbelow
 from typing import Any
 
+from . import kitty
 from .layout import cells, clean, cut
 
 ESC = "\x1b["
 RESET = ESC + "0m"
+# Give each Peruse process its own range, including panes sharing a terminal.
+_FIRST_IMAGE = 0x1000_0000 + randbelow(0x6000_0000)
 
 
 def color_depth() -> int:
@@ -98,19 +102,14 @@ class Graphic:
     height: int
     method: str
     data: str  # Base64 PNG. Kept separate from position for cached illustrations.
+    source: tuple[int, int, int, int] | None = None  # x, y, width, height in source pixels
 
     def render(self, identifier: int) -> str:
-        head = f"{ESC}{self.y + 1};{self.x + 1}H"
         if self.method == "iterm":
+            head = f"{ESC}{self.y + 1};{self.x + 1}H"
             size = f"width={self.width};height={self.height}"
             return head + f"\033]1337;File=inline=1;{size}:{self.data}\a"
-        parts = [head]
-        params = f"a=T,f=100,i={identifier},c={self.width},r={self.height},C=1,q=2,"
-        for start in range(0, len(self.data), 4096):
-            more = int(start + 4096 < len(self.data))
-            parts.append(f"\033_G{params}m={more};{self.data[start : start + 4096]}\033\\")
-            params = ""
-        return "".join(parts)
+        return kitty.display(self, identifier)
 
 
 class Screen:
@@ -121,7 +120,7 @@ class Screen:
         self.lines: list[list[Piece]] = [[] for _ in range(h)]
         self.targets: list[Target] = []
         self.graphics: dict[int, Graphic] = {}
-        self._next_image = 96371
+        self._next_image = _FIRST_IMAGE
         self.cursor: tuple[int, int] | None = None
 
     def place(self, graphic: Graphic):
@@ -130,7 +129,10 @@ class Screen:
 
     @property
     def graphic(self) -> str:
-        return "".join(image.render(i) for i, image in self.graphics.items())
+        placements = kitty.Kitty().diff(self.graphics, overlay=False, redraw=True, refresh=True)
+        return placements + "".join(
+            image.render(i) for i, image in self.graphics.items() if image.method == "iterm"
+        )
 
     def put(
         self,
@@ -208,46 +210,48 @@ class Renderer:
     def __init__(self):
         self.old: list[str] = []
         self.size = None
-        self.graphics: dict[int, Graphic] = {}
+        self.iterm: set[Graphic] = set()
+        self.kitty = kitty.Kitty()
 
     def delete_graphics(self, keep: dict[int, Graphic] | None = None) -> str:
-        return "".join(
-            f"\033_Ga=d,d=I,i={i},q=2\033\\"
-            for i, image in self.graphics.items()
-            if image.method == "kitty" and (not keep or keep.get(i) != image)
-        )
+        return self.kitty.delete(keep)
 
-    def diff(self, screen: Screen) -> str:
-        clear = (screen.w, screen.h, screen.theme) != self.size
+    def diff(self, screen: Screen, *, overlay: bool = False) -> str:
+        refresh = self.size is None  # initial paint or explicit Ctrl+L
+        size = screen.w, screen.h, screen.theme
+        # iTerm2 embeds pictures in the cell grid. Clear stale placements on
+        # removal or movement. New thumbnails can arrive in any order and
+        # renumber earlier ones, so match by pixels and position.
+        iterm = {g for g in screen.graphics.values() if g.method == "iterm"}
+        redraw = size != self.size or not self.iterm.issubset(iterm)
         chunks = [ESC + "?25l"]
-        # iTerm2 images are part of the cell grid. Kitty placements can be
-        # removed independently, without clearing the whole screen on each pan.
-        if self.graphics != screen.graphics and any(
-            g.method == "iterm" for g in self.graphics.values()
-        ):
-            clear = True
-        if self.graphics:
-            chunks.append(self.delete_graphics(None if clear else screen.graphics))
-        self.size = (screen.w, screen.h, screen.theme)
-        if clear:
-            chunks.extend((ansi("", screen.theme, screen.plain), ESC + "2J"))
+        self.size = size
+        if redraw:
+            # CSI 2 J can discard images. On resize repaint all text rows
+            # and re-place the existing PNGs instead.
+            if refresh or self.iterm or not self.kitty.images:
+                chunks.extend((ansi("", screen.theme, screen.plain), ESC + "2J"))
             self.old = []
         lines = [screen.render(i) for i in range(screen.h)]
         for i, line in enumerate(lines):
             if i >= len(self.old) or line != self.old[i]:
                 chunks.extend((f"{ESC}{i + 1};1H", line))
         chunks.append(RESET)
+        commands = self.kitty.diff(screen.graphics, overlay=overlay, redraw=redraw, refresh=refresh)
+        if commands:
+            chunks.insert(0, ESC + "?2026h")
+            chunks.append(commands)
         for i, image in screen.graphics.items():
+            if image.method != "iterm":
+                continue
             rows = slice(image.y, image.y + image.height)
-            if (
-                clear
-                or self.graphics.get(i) != image
-                or (image.method == "iterm" and self.old[rows] != lines[rows])
-            ):
+            if redraw or image not in self.iterm or self.old[rows] != lines[rows]:
                 chunks.append(image.render(i))
         self.old = lines
-        self.graphics = screen.graphics.copy()
+        self.iterm = iterm
         if screen.cursor:
             y, x = screen.cursor
             chunks.append(f"{ESC}{y + 1};{min(screen.w, x + 1)}H{ESC}?25h")
+        if commands:
+            chunks.append(ESC + "?2026l")
         return "".join(chunks)

@@ -42,7 +42,8 @@ Peruse uses your terminal colors and centers one column of text. The chapter and
 | Keep reading at a match and step between hits | **Enter** then **n** or **N** |
 | Follow a link or read a footnote | **Enter** |
 | Backtrack after a jump | **u** |
-| See a picture or the original PDF page | **p** |
+| Inspect an illustration or switch between original and reflowed pages | **p** |
+| Browse thumbnails of pages or illustrations | **P** |
 | Bookmark this spot or open your marks | **b** or **B** |
 | Highlight, copy or annotate a passage | **v** or drag across text |
 | Write a note | **a** |
@@ -50,9 +51,19 @@ Peruse uses your terminal colors and centers one column of text. The chapter and
 
 New EPUBs open at the start of the text when the book identifies it. **Home** takes you to the very front and **J** brings you back to the text. On a wide screen, try **2** for facing pages. For an estimate of time left, press **m**.
 
+## Illustrated reading
+
+![An illustrated PDF in Peruse with a small page counter and shortcuts](docs/pdf.png)
+
+Open a PDF in Kitty, Ghostty, WezTerm or iTerm2 to see the printed page. Press **w** to fill the width, then **Space** to read down the page a screen at a time. **D** switches to dark paper. Peruse remembers the view for each book.
+
+Press **P** for a visual index. Click a page or type its number and press **Enter**. In an illustrated EPUB, browse the pictures with **← →** and press **Esc** to return to the passage you left.
+
+![Eight thumbnails in the page browser](docs/pages.png)
+
 ## Your library
 
-![The Peruse library with titles, authors, favorites and progress](docs/library.png)
+![The library with titles, authors, progress and the selected book’s cover](docs/covers.png)
 
 Open a file to add it in place. Open a folder to track it and its subfolders. On your next visit to the library, Peruse checks for changes. When there’s space below the books, you can see the passage where you stopped. A few words from a title, author, series or path open a unique match or show a short list.
 
@@ -72,7 +83,7 @@ Books stay where you put them. Your place, notes, shelves and preferences live i
 
 Run `peruse --formats` to check extensions and installed helpers. [Optional local tools](docs/guide.md#optional-tools) add DjVu, CBR, CB7, older Word and ebook formats, Org, LaTeX, notebooks and more. Encrypted books require an unprotected copy.
 
-PDF text reflows. Scans open in page view, where **w** fits the width. Kitty-compatible graphics terminals and iTerm2 can display full images. Other terminals use character art in page view. Press **O** for local OCR with Tesseract.
+In text terminals, readable PDFs open as reflowed text. Scans and comics use character art when pixels are unavailable. Press **O** for local OCR with Tesseract. See [page view and pictures](docs/guide.md#page-view-and-pictures) for mouse controls, terminal support and overrides.
 
 [Reading guide](docs/guide.md) · [Development and tests](docs/development.md) · [CI](https://github.com/yungibly/peruse/actions/workflows/ci.yml)
 

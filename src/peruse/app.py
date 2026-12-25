@@ -14,6 +14,8 @@ from .commands import DISPLAY, Command, commands
 from .layout import cells, clean, cut
 from .library import Library
 from .model import BookError, Position
+from .pagegrid import PageGrid
+from .pageview import PageView
 from .panels import Choice, Field, Panel, hints, reading_panel
 from .reading import Preferences, Reading
 from .readtools import ReadTools
@@ -38,6 +40,7 @@ class App:
         self.tips = []
         self.expiry = 0.0
         self.jobs: set[asyncio.Task] = set()
+        self.grid_lock = asyncio.Lock()
         self.retired = []
         self.changed = asyncio.Event()
         self.output = ""
@@ -100,7 +103,8 @@ class App:
             book = formats.open_book(path)
             try:
                 item = self.db.add(path, book.meta)
-                reader = Reading(book, item, self.prefs, self.db.annotations(item.id))
+                view = PageView.load(self.db.page_view(item.id)) if book.page else None
+                reader = Reading(book, item, self.prefs, self.db.annotations(item.id), view)
                 reader.modified = modified
                 if position is not None:
                     reader.move_to(position)
@@ -130,7 +134,9 @@ class App:
             reader.item = self.db.get(reader.item.id)
             if reader.pos != reader.item.pos:
                 reader.dirty = True
-            if self.prefs.footer and not self.db.setting("introduced", False):
+            if reader.picture:
+                self.notify = ""
+            elif self.prefs.footer and not self.db.setting("introduced", False):
                 intro = (
                     ("Home", "front matter") if fresh and reader.book.start else ("Tab", "library")
                 )
@@ -165,6 +171,7 @@ class App:
                 min(0.999, r.progress.fraction(r.resume_pos)),
                 r.elapsed,
                 excerpt=self.shelf.excerpt(r),
+                page_view=r.page_view.state(r.picture) if r.book.page else None,
             )
             r.dirty = False
             r.elapsed = 0
@@ -181,6 +188,7 @@ class App:
         for close in self.retired:
             close()
         self.retired.clear()
+        self.shelf.covers.clear()
 
     def tick(self):
         now = time.monotonic()
@@ -383,22 +391,42 @@ class App:
                 entries = [c for c in entries if c.key != "J"]
             if not r.book.page and not r.book.image:
                 entries = [c for c in entries if c.key not in {"O", "p"}]
+            if not r.book.page:
+                entries = [c for c in entries if c.key != "P"]
+                if r.plates:
+                    entries.insert(
+                        3,
+                        Command(
+                            "P", "Browse illustrations", keywords="gallery pictures plates images"
+                        ),
+                    )
         elif context == "picture":
             image = r.picture
             if image.key:
-                entries = [c for c in entries if c.key not in {" ", "backspace"}]
-            if not image.key and (not r.explicit_page or r.layout.scan(r.pos)):
-                entries = [c for c in entries if c.key != "p"]
-            if not image.fits_width and image.zoom == 1:
-                entries = [c for c in entries if c.key != "left"]
-            if image.fits_width or image.zoom != 1:
                 entries = [
-                    c if c.key != "left" else Command("down", "Pan down", ("j",)) for c in entries
+                    c
+                    for c in entries
+                    if c.key not in {" ", "backspace", "pageup", "pagedown", "down"}
                 ]
+                if r.plate_index is not None:
+                    entries += [
+                        Command("P", "Browse illustrations", keywords="gallery plates"),
+                        Command("enter", "Read at this illustration"),
+                    ]
+                    if len(r.plates) > 1:
+                        entries += [
+                            Command("pagedown", "Next illustration"),
+                            Command("pageup", "Previous illustration"),
+                        ]
+            elif r.layout.scan(r.pos):
+                entries = [c for c in entries if c.key != "p"]
+            entries.append(Command("tab", "Library"))
             entries += [
                 c
                 for c in commands("reader")
-                if c.key in {"t", "g", "i", "tab", "q", "s", "b", "B", ","}
+                if c.key in {"t", "g", "i", "q", "s", "b", "B", ",", "/", "u", "U", "c-p"}
+                or (c.key == "P" and r.book.page)
+                or (c.key == "enter" and r.links)
             ]
 
         def select(key):
@@ -457,7 +485,9 @@ class App:
         elif self.reader:
             try:
                 self.reader.draw(
-                    out, preview_footer=bool(self.panel and self.panel.tag == "settings")
+                    out,
+                    preview_footer=bool(self.panel and self.panel.tag == "settings"),
+                    reserve_message=bool(self.notify and not self.tips),
                 )
                 if self.panel and self.panel.tag == "selection" and self.reader.select is None:
                     self.dismiss()
@@ -468,6 +498,8 @@ class App:
                 self.message("Cannot display page", str(exc))
                 out = Screen(w, h, self.prefs.theme, plain)
                 self.panel.draw(out)
+        if self.reader and self.reader.picture and self.tips:
+            self.notify = ""
         if self.notify and w >= 20 and h >= 6:
             out.clear_row(h - 1)
             if self.tips:
@@ -508,6 +540,9 @@ class App:
     def panel_key(self, key, paste):
         p = self.panel
         tag = p.tag
+        if isinstance(p, PageGrid):
+            p.handle(key)
+            return
         if key == "paste" and p.field is None and tag in {"shelf", "welcome", "files"}:
             self.shelf.paste(paste)
             return
@@ -609,6 +644,8 @@ class App:
         kind, value = action
         if kind == "choice" and self.panel:
             self.panel.index = value
+            if isinstance(self.panel, PageGrid):
+                self.panel.digits = ""
             if right and self.panel.tag in {"shelf", "files"}:
                 self.shelf.context()
             elif not right:
@@ -719,33 +756,9 @@ class App:
                 r.select = r.anchor = None
                 self.say("Sent selection to terminal clipboard")
             return
-        if r.picture:
-            fit = r.picture.zoom == 1 and not r.picture.fits_width
-            if key == "escape" and not fit:
-                r.picture.adjust("0")
-                return
-            if key in {"escape", "p"}:
-                if r.picture.key or (r.explicit_page and not r.layout.scan(r.pos)):
-                    r.explicit_page = False
-                    r.picture = None
-                elif key == "p":
-                    t.recognize()
-                else:
-                    self.reader_key("tab")
-                return
-            if key in {"left", "right", "up", "down", "h", "j", "k", "l", "+", "=", "-", "0", "w"}:
-                horizontal = key in {"left", "right", "h", "l"}
-                vertical = key in {"up", "down", "j", "k"}
-                if not r.picture.key and (
-                    (fit and (horizontal or vertical)) or (r.picture.fits_width and horizontal)
-                ):
-                    self.turn(1 if key in {"right", "l", "down", "j"} else -1)
-                else:
-                    r.picture.adjust(key)
-                return
-            if r.picture.key and key in {" ", "backspace", "pagedown", "pageup"}:
-                r.picture = None
-                return
+        r.try_original = False
+        if r.picture and self.picture_key(key):
+            return
         if key == "escape" and r.match:
             r.match = None
             return
@@ -783,7 +796,7 @@ class App:
                 * (max(1, r.height // 2) if key.startswith("c-") else 1)
             )
         elif key == "home":
-            r.move_to(Position(), True)
+            r.beginning()
         elif key == "J":
             r.move_to(r.book.start or Position(), True)
         elif key == "G":
@@ -805,6 +818,8 @@ class App:
             t.links()
         elif key == "p":
             t.picture()
+        elif key == "P" and (r.book.page or r.plates):
+            self.present(PageGrid(self))
         elif key == "O":
             t.recognize()
         elif key == "i":
@@ -853,9 +868,74 @@ class App:
             r.next_step = time.monotonic() + 1.5
             self.say(f"Scrolling at {self.prefs.pace} wpm   A pauses" if r.automatic else "Paused")
 
-    def turn(self, direction):
+    def picture_key(self, key):
+        r = self.reader
+        image = r.picture
+        if key == "escape" and (image.zoom != 1 or image.fits_width):
+            key = "0"
+        if key == "enter" and (index := r.plate_index) is not None:
+            r.hide_picture()
+            r.move_to(r.plates[index].pos, jump=True)
+        elif key in {"escape", "p"}:
+            if image.key or not r.layout.scan(r.pos):
+                r.hide_picture()
+            elif key == "p":
+                self.tools.recognize()
+            else:
+                self.reader_key("tab")
+        elif key in {"+", "=", "-", "0", "w", "D"}:
+            image.adjust(key)
+            r.dirty = True
+        elif key in {" ", "backspace", "c-d", "c-u", "pagedown", "pageup", "c-f", "c-b"}:
+            direction = 1 if key in {" ", "c-d", "pagedown", "c-f"} else -1
+            continuous = key in {" ", "backspace", "c-d", "c-u"}
+            if continuous and image.pan_page(direction):
+                r.dirty = True
+            elif image.key and not continuous and r.plate_index is not None:
+                self.adjacent_plate(direction)
+            elif image.key:
+                r.hide_picture()
+            else:
+                self.turn(direction, continuous=continuous)
+        elif key in {"left", "right", "up", "down", "h", "j", "k", "l"}:
+            vertical = key in {"up", "down", "j", "k"}
+            direction = 1 if key in {"right", "down", "j", "l"} else -1
+            zoomed = image.zoom > 1 or image.fits_width
+            if vertical and zoomed and r.viewer.can_pan_y:
+                before = image.y
+                image.adjust(key)
+                r.dirty = True
+                if before == image.y and not image.key:
+                    self.turn(direction, continuous=True)
+            elif not vertical and zoomed and r.viewer.can_pan_x:
+                image.adjust(key)
+                r.dirty = True
+            elif image.key and not vertical and r.plate_index is not None:
+                self.adjacent_plate(direction)
+            elif not image.key:
+                self.turn(direction, continuous=vertical)
+        else:
+            return False
+        return True
+
+    def adjacent_plate(self, direction):
+        r = self.reader
+        index = r.plate_index + direction
+        if 0 <= index < len(r.plates):
+            r.show_plate(index)
+        elif len(r.plates) > 1:
+            self.say("Last illustration" if direction > 0 else "First illustration")
+
+    def turn(self, direction, *, continuous=False):
         if not self.reader.turn(direction):
             if direction > 0:
                 self.shelf.completed()
             else:
                 self.say("Beginning of book")
+        elif (
+            continuous
+            and direction < 0
+            and (image := self.reader.picture)
+            and (image.fits_width or image.zoom > 1)
+        ):
+            image.y = 1.0
