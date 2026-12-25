@@ -178,6 +178,9 @@ def test_late_search_and_illustration_captions():
 
 
 def test_small_character_art_scans_and_zoom(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("COLORTERM", "truecolor")
     monkeypatch.setenv("PERUSE_GRAPHICS", "ansi")
     widths = []
 

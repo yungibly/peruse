@@ -5,12 +5,14 @@ from __future__ import annotations
 import re
 from collections import Counter
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from threading import RLock
 
 import pymupdf as mupdf
 from PIL import Image
+from wcwidth import wcswidth
 
 from ..model import Block, Book, BookError, Entry, Metadata, Position, Section, Span
 from .doc_common import Pages, clean, label, page_toc, picture
@@ -77,6 +79,7 @@ class _Line:
     x1: float
     y1: float
     image: str = ""
+    table: bool = False
 
     def margin(self, height: float) -> str:
         if self.y1 < height * 0.11:
@@ -169,9 +172,77 @@ def _running(doc: mupdf.Document) -> set[tuple[str, str]]:
     return {key for key, n in counts.items() if n >= 3}
 
 
+def _table_rows(lines: list[_Line]) -> list[_Line]:
+    """Keep repeated, aligned groups of short cells together before finding columns."""
+    rows: list[list[_Line]] = []
+    for line in lines:
+        if not rows or abs(rows[-1][0].y1 - line.y1) > line.size * 0.3:
+            rows.append([])
+        rows[-1].append(line)
+    for row in rows:
+        row.sort(key=lambda cell: cell.x0)
+
+    result = []
+    start = 0
+    while start < len(rows):
+        first = rows[start]
+        end = start
+        if len(first) >= 2:
+            while end < len(rows):
+                row = rows[end]
+                if (
+                    len(row) != len(first)
+                    or (end > start and row[0].y0 - rows[end - 1][0].y1 > first[0].size * 3)
+                    or any(c.image or len(c.text) > 50 for c in row)
+                    or any(b.x0 - a.x1 < a.size * 0.6 for a, b in pairwise(row))
+                    or any(
+                        min(abs(a.x0 - b.x0), abs(a.x1 - b.x1)) > a.size for a, b in zip(first, row)
+                    )
+                ):
+                    break
+                end += 1
+        # Two columns of text are usually newspaper prose. Require a run of
+        # numeric values in the second column before treating them as a table.
+        table = rows[start:end]
+        if len(table) < 2 or (
+            len(first) == 2
+            and not all(
+                re.fullmatch(r"[-+−(]?\d[\d.,:/ %−-]*(?:\)|[A-Za-z]{1,4})?", row[1].text.strip())
+                for row in table[1:]
+            )
+        ):
+            for row in table or [first]:
+                result.extend(row)
+            start = max(start + 1, end)
+            continue
+        delimiter = "  │  " if len(first) <= 4 else " │ "
+        widths = [max(wcswidth(c.text) for c in col) for col in zip(*table, strict=True)]
+        align = sum(widths) + len(delimiter) * (len(first) - 1) <= 68
+        for row in table:
+            left = row[0]
+            text = ""
+            spans = []
+            for i, cell in enumerate(row):
+                offset = len(text)
+                spans.extend(
+                    Span(offset + s.start, offset + min(s.end, len(cell.text)), s.style, s.href)
+                    for s in cell.spans
+                    if s.start < len(cell.text)
+                )
+                text += cell.text
+                if i + 1 < len(row):
+                    if align:
+                        text += " " * (widths[i] - wcswidth(cell.text))
+                    text += delimiter
+            result.append(replace(left, text=text, spans=spans, x1=row[-1].x1, table=True))
+        start = end
+    return result
+
+
 def _order(lines: list[_Line], width: float) -> list[_Line]:
     """Find a gutter even on asymmetric pages. Spanning lines divide bands."""
     lines.sort(key=lambda line: (line.y0, line.x0))
+    lines = _table_rows(lines)
     if len(lines) < 6:
         return lines
     # A paper's gutter needn't coincide with the centre of the paper. Favour
@@ -216,6 +287,8 @@ def _order(lines: list[_Line], width: float) -> list[_Line]:
 
 
 def _kind(line: _Line, size: float) -> str:
+    if line.table:
+        return "list"
     bold = any(s.style == "bold" for s in line.spans)
     if len(line.text) < 180 and line.size >= (1.12 if bold else 1.22) * size:
         return "h1" if line.size >= 1.6 * size else "h2"
@@ -266,6 +339,8 @@ def _footnotes(blocks, starts, size, height, index, notes, targets):
     """Link only markers corroborated by small print lower down the same page."""
     refs = {}
     for i, (block, line) in enumerate(zip(blocks, starts)):
+        if line.table:
+            continue
         if line.size < 0.94 * size and line.y0 > height * 0.57:
             match = _NOTE_ID.match(block.text)
             if match:

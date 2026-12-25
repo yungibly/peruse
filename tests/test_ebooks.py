@@ -554,3 +554,70 @@ def test_gutenberg_backlinks_printed_notes_and_formatted_link_labels():
     assert blocks[3].text[ref.start : ref.end] == "*"
     assert book.notes[ref.href] == "* Translation."
     assert not blocks[5].spans
+
+
+@pytest.mark.parametrize("suffix", [".txt.xz", ".html.gz", ".md.bz2", ".mkdn"])
+def test_compressed_standalone_documents(tmp_path, suffix):
+    import lzma
+
+    path = tmp_path / ("Morning" + suffix)
+    pack = {".xz": lzma.compress, ".gz": gzip.compress, ".bz2": bz2.compress}
+    text = "The last cloud lifted."
+    source = f"<p>{text}</p>" if ".html" in suffix else text
+    path.write_bytes(pack.get(path.suffix, bytes)(source.encode()))
+    assert supported(path)
+    book = ebooks.open_book(path)
+    assert book.meta.title == "Morning"
+    assert book.meta == ebooks.metadata(path)
+    assert book.sections[0].blocks[0].text == text
+
+
+@pytest.mark.parametrize("suffix", [".htmlz", ".html.zip", ".txtz", ".txt.zip"])
+def test_single_document_package(tmp_path, suffix):
+    path = tmp_path / ("Trail" + suffix)
+    with ZipFile(path, "w") as archive:
+        if "html" in suffix:
+            archive.writestr(
+                "book/index.html", '<h1>Trailhead</h1><p>Look up.</p><img src="tree.png"/>'
+            )
+            archive.writestr("book/tree.png", _picture())
+        else:
+            archive.writestr("text.txt", "Chapter One\n\nLook up.")
+        archive.writestr(
+            "metadata.opf",
+            "<package><metadata><title>The Trail</title><creator>C. Reed</creator></metadata></package>",
+        )
+    assert supported(path)
+    book = ebooks.open_book(path)
+    try:
+        assert book.meta == ebooks.metadata(path)
+        assert book.meta.title == "The Trail" and book.meta.author == "C. Reed"
+        assert any(b.text == "Look up." for b in book.sections[0].blocks)
+        if "html" in suffix:
+            assert book.image(book.sections[0].blocks[-1].image).size == (9, 7)
+    finally:
+        if book.close:
+            book.close()
+    assert not (tmp_path / "book").exists()
+
+
+def test_archive_reports_multiple_sources(tmp_path):
+    path = tmp_path / "Letters.txt.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("a.txt", "first")
+        archive.writestr("b.txt", "second")
+    with pytest.raises(BookError, match="several documents"):
+        ebooks.open_book(path)
+
+
+def test_kobo_and_zipped_fictionbook_suffixes(tmp_path):
+    kobo = tmp_path / "sea.kepub"
+    _epub(kobo)
+    assert supported(kobo) and ebooks.metadata(kobo).title == "A Day at Sea"
+    fb = tmp_path / "story.fbz"
+    with ZipFile(fb, "w") as archive:
+        archive.writestr(
+            "short.fb2", "<FictionBook><body><section><p>Skies.</p></section></body></FictionBook>"
+        )
+    assert supported(fb)
+    assert ebooks.open_book(fb).sections[0].blocks[0].text == "Skies."

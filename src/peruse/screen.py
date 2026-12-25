@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -10,9 +11,22 @@ from .layout import cells, clean, cut
 
 ESC = "\x1b["
 RESET = ESC + "0m"
+
+
+def color_depth() -> int:
+    term = os.getenv("TERM", "").lower()
+    if "NO_COLOR" in os.environ or term in {"dumb", "unknown", "vt100"}:
+        return 0
+    if os.getenv("COLORTERM", "").lower() in {"truecolor", "24bit"}:
+        return 1 << 24
+    if not term or term in {"xterm-kitty", "xterm-ghostty", "wezterm"} or "direct" in term:
+        return 1 << 24
+    return 256 if "256" in term else 16
+
+
 # foreground, background, accent, muted, selection, marker
 THEMES = {
-    "Terminal": (None, None, 30, None, None, 179),
+    "Terminal": (None, None, 6, None, None, 179),
     "Dusk": (253, 235, 115, 245, 23, 222),
     "Paper": (237, 230, 24, 243, 152, 130),
     "Midnight": (252, 233, 110, 245, 24, 222),
@@ -51,7 +65,9 @@ def ansi(style: str, theme: str, plain: bool) -> str:
             codes.append(code)
     if not plain:
         if fg is not None:
-            codes.append(f"38;5;{fg}")
+            # Respect the user's own cyan in the default theme. It follows
+            # light/dark changes and also works in a 16-color terminal.
+            codes.append(str(30 + fg) if fg < 8 else f"38;5;{fg}")
         if bg is not None:
             codes.append(f"48;5;{bg}")
     return ESC + ";".join(codes) + "m"
@@ -74,15 +90,47 @@ class Target:
     action: Any
 
 
+@dataclass(frozen=True, slots=True)
+class Graphic:
+    x: int
+    y: int
+    width: int
+    height: int
+    method: str
+    data: str  # Base64 PNG. Kept separate from position for cached illustrations.
+
+    def render(self, identifier: int) -> str:
+        head = f"{ESC}{self.y + 1};{self.x + 1}H"
+        if self.method == "iterm":
+            size = f"width={self.width};height={self.height}"
+            return head + f"\033]1337;File=inline=1;{size}:{self.data}\a"
+        parts = [head]
+        params = f"a=T,f=100,i={identifier},c={self.width},r={self.height},C=1,q=2,"
+        for start in range(0, len(self.data), 4096):
+            more = int(start + 4096 < len(self.data))
+            parts.append(f"\033_G{params}m={more};{self.data[start : start + 4096]}\033\\")
+            params = ""
+        return "".join(parts)
+
+
 class Screen:
     def __init__(self, w: int, h: int, theme: str = "Terminal", plain: bool = False):
         self.w, self.h = w, h
-        self.theme = theme if theme in THEMES and not plain else "Terminal"
+        self.theme = theme if theme in THEMES and not plain and color_depth() > 16 else "Terminal"
         self.plain = plain
         self.lines: list[list[Piece]] = [[] for _ in range(h)]
         self.targets: list[Target] = []
-        self.graphic: str = ""
+        self.graphics: dict[int, Graphic] = {}
+        self._next_image = 96371
         self.cursor: tuple[int, int] | None = None
+
+    def place(self, graphic: Graphic):
+        self.graphics[self._next_image] = graphic
+        self._next_image += 1
+
+    @property
+    def graphic(self) -> str:
+        return "".join(image.render(i) for i, image in self.graphics.items())
 
     def put(
         self,
@@ -123,6 +171,10 @@ class Screen:
     def clear_row(self, y: int):
         self.lines[y].clear()
         self.targets = [t for t in self.targets if t.y != y]
+        # A note or prompt can cover only part of an inline illustration.
+        for i, image in list(self.graphics.items()):
+            if image.y <= y < image.y + image.height:
+                del self.graphics[i]
 
     def render(self, y: int) -> str:
         base = ansi("", self.theme, self.plain)
@@ -156,15 +208,26 @@ class Renderer:
     def __init__(self):
         self.old: list[str] = []
         self.size = None
-        self.graphic = ""
+        self.graphics: dict[int, Graphic] = {}
+
+    def delete_graphics(self, keep: dict[int, Graphic] | None = None) -> str:
+        return "".join(
+            f"\033_Ga=d,d=I,i={i},q=2\033\\"
+            for i, image in self.graphics.items()
+            if image.method == "kitty" and (not keep or keep.get(i) != image)
+        )
 
     def diff(self, screen: Screen) -> str:
         clear = (screen.w, screen.h, screen.theme) != self.size
-        graphic_changed = self.graphic != screen.graphic or clear
         chunks = [ESC + "?25l"]
-        if self.graphic and graphic_changed:
-            chunks.append(delete_graphic(self.graphic))
+        # iTerm2 images are part of the cell grid. Kitty placements can be
+        # removed independently, without clearing the whole screen on each pan.
+        if self.graphics != screen.graphics and any(
+            g.method == "iterm" for g in self.graphics.values()
+        ):
             clear = True
+        if self.graphics:
+            chunks.append(self.delete_graphics(None if clear else screen.graphics))
         self.size = (screen.w, screen.h, screen.theme)
         if clear:
             chunks.extend((ansi("", screen.theme, screen.plain), ESC + "2J"))
@@ -173,16 +236,18 @@ class Renderer:
         for i, line in enumerate(lines):
             if i >= len(self.old) or line != self.old[i]:
                 chunks.extend((f"{ESC}{i + 1};1H", line))
-        self.old = lines
         chunks.append(RESET)
-        if screen.graphic and graphic_changed:
-            chunks.append(screen.graphic)
-        self.graphic = screen.graphic
+        for i, image in screen.graphics.items():
+            rows = slice(image.y, image.y + image.height)
+            if (
+                clear
+                or self.graphics.get(i) != image
+                or (image.method == "iterm" and self.old[rows] != lines[rows])
+            ):
+                chunks.append(image.render(i))
+        self.old = lines
+        self.graphics = screen.graphics.copy()
         if screen.cursor:
             y, x = screen.cursor
             chunks.append(f"{ESC}{y + 1};{min(screen.w, x + 1)}H{ESC}?25h")
         return "".join(chunks)
-
-
-def delete_graphic(graphic: str) -> str:
-    return "\033_Ga=d,d=I,i=96371,q=2\033\\" if "\033_G" in graphic else ""
