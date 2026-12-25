@@ -3,32 +3,54 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from pathlib import Path
 
 from . import formats
-from .library import Item
+from .library import Item, natural
 from .model import Position
 from .panels import Choice, Field, Panel
+from .shelfviews import (
+    FileChoice,
+    FileView,
+    LibraryView,
+    PathChoice,
+    ShelfMenu,
+    book_format,
+    short_path,
+)
 
 DEMO = Path(__file__).with_name("the-night-ferry.md")
 ORDER = ["recent", "title", "author", "series", "progress", "added"]
 FILTER = ["all", "reading", "new", "favorites", "finished", "missing"]
+GROUPS = {
+    "Author": lambda b: b.meta.author,
+    "Series": lambda b: b.meta.series,
+    "Format": book_format,
+    "Folder": lambda b: b.path.parent,
+}
+EMPTY = {
+    "favorites": "No favorites yet. Press Esc, then * on a book to save it here.",
+    "finished": "No finished books yet. Press Esc, then F to mark a book finished.",
+    "reading": "Nothing in progress. Press Esc and open a book to start reading.",
+    "new": "No unread books. Press o to open a new one.",
+    "missing": "All books are available.",
+}
 
 
-def description(item: Item) -> str:
-    data = item.meta
-    series = f"{data.series} {data.number}".strip()
-    return "   ·   ".join(filter(None, [data.author, series, item.path.suffix[1:].upper()]))
-
-
-def as_choice(item: Item) -> Choice:
-    status = {"finished": "Read", "reading": f"{round(item.progress * 100)}%", "new": "New"}[
-        item.status
-    ]
+def as_choice(item: Item, order: str) -> Choice:
+    status = ""
     if item.missing:
         status = "Missing"
+    elif item.status == "finished":
+        status = "Read"
+    elif item.status == "reading":
+        status = f"{min(99, round(item.progress * 100))}%"
+    detail = item.meta.author
+    if order == "series" and item.meta.series:
+        detail = f"{item.meta.series} {item.meta.number}".strip()
     star = "★ " if item.favorite else ""
-    return Choice(star + item.meta.title, item, description(item), status, str(item.path))
+    return Choice(star + item.meta.title, item, detail, status)
 
 
 class Shelf:
@@ -40,35 +62,38 @@ class Shelf:
             self.order = "recent"
         self.filter = "all"
         self.collection = None
+        self.group = None
         self.query = ""
+        self.marked: set[int] = set()
         self.pending = False
         self.errors: list[str] = []
         self.folder = Path(self.db.setting("folder", str(Path.cwd())))
         self.hidden = False
 
+    def filtered(self):
+        return bool(
+            self.marked or self.query or self.group or self.collection or self.filter != "all"
+        )
+
+    def clear_filter(self):
+        current = self.app.panel.current()
+        if self.marked:
+            self.marked.clear()
+        elif self.query:
+            self.query = ""
+        else:
+            self.filter, self.collection, self.group = "all", None, None
+        self.refresh(getattr(current, "id", None))
+
     def show(self, query="", focus=None):
         self.app.save()
         self.query = query
+        self.marked.clear()
         if query:
-            self.filter = "all"
-            self.collection = None
-        panel = Panel(
-            "Library",
-            "shelf",
-            self.open,
-            filtered=False,
-            footer=[
-                ("Enter", "read"),
-                ("/", "find"),
-                ("o", "open"),
-                ("f", "filter"),
-                ("s", "sort"),
-                ("?", "more"),
-            ],
-        )
+            self.filter, self.collection, self.group = "all", None, None
+        panel = LibraryView(self)
         if query:
             panel.field = Field(query)
-        panel.placeholder = "Title, author, series or file"
         panel.actions = {
             "o": self.browse,
             "s": self.sort,
@@ -79,10 +104,13 @@ class Shelf:
             "i": self.details,
             "D": self.remove,
             "F": self.finish,
+            "e": self.context,
+            "x": self.select,
+            "X": self.select_all,
             "d": lambda: self.app.open(DEMO),
             "r": self.scan,
             "R": self.folders,
-            "a": self.add,
+            "a": self.browse,
             "E": self.report,
             "B": lambda: self.app.tools.marks(True),
             ",": self.app.settings,
@@ -98,57 +126,58 @@ class Shelf:
         if p.field is not None:
             self.query = p.field.value
         items = self.db.items(self.query[:512], self.order, self.filter, self.collection)
-        p.entries = [as_choice(item) for item in items]
+        p.title = self.collection or (
+            "Library" if self.filter == "all" else self.filter.capitalize()
+        )
+        if self.group:
+            key, value = self.group
+            if key == "Tracked":
+                items = [b for b in items if b.path.is_relative_to(value)]
+            else:
+                items = [b for b in items if GROUPS[key](b) == value]
+            p.title = (value.name or str(value)) if isinstance(value, Path) else value
+        if self.marked:
+            self.marked.intersection_update(b.id for b in items)
+        p.entries = [as_choice(item, self.order) for item in items]
+        if self.group and self.group[0] == "Author":
+            for entry in p.entries:
+                if entry.detail == p.title:
+                    entry.detail = ""
         p.index = min(p.index, max(0, len(items) - 1))
         if focus:
             p.index = next((i for i, b in enumerate(items) if b.id == focus), p.index)
-        title = self.collection or ("Library" if self.filter == "all" else self.filter.capitalize())
-        p.title = f"{title}   {len(items)}" if items else title
         p.subtitle = "Scanning…" if self.pending else self.order.capitalize()
         if self.query and not p.field:
             p.subtitle = f"“{self.query}”"
-        if p.field is not None:
-            p.footer = [("Enter", "read"), ("Tab", "keep results"), ("Esc", "clear")]
-        else:
-            p.footer = [
-                ("Enter", "read"),
-                ("/", "find"),
-                ("o", "open"),
-                ("f", "filter"),
-                ("s", "sort"),
-                ("?", "more"),
-            ]
         if self.pending:
             p.message = "Looking for books…"
-        elif self.query or self.collection or self.filter != "all":
-            p.message = "No books match. Press Esc to reset."
+        elif self.query:
+            p.message = "No matching books. Press Esc to clear the search."
+        elif self.filtered():
+            p.message = EMPTY.get(self.filter, "No books here. Press Esc for the full library.")
         elif not items and p.field is None:
             self.welcome()
 
     def welcome(self):
         actions = [
-            Choice(
-                "Open a book or folder", "o", "Press a inside a folder to add all its books.", "o"
-            ),
+            Choice("Open a book or folder", "o", "Browse files or paste a path.", "o"),
             Choice("Read The Night Ferry", "d", "A short story included with Peruse.", "d"),
         ]
+        if self.db.roots():
+            actions.append(Choice("Tracked folders", "R", "Refresh with r to find new books.", "R"))
         if self.errors:
             actions.append(Choice("View import report", "E", right="E"))
-
-        def run(key):
-            if key:
-                self.app.key(key)
-
         p = Panel(
             "Peruse",
             "welcome",
-            run,
+            self.app.key,
             actions,
-            footer=[("Enter", "open"), ("↑ ↓", "choose"), ("q", "quit")],
+            footer=[("Enter", "open"), ("g", "path"), ("?", "more"), ("q", "quit")],
         )
         p.actions = {
             "o": self.browse,
             "a": self.browse,
+            "g": self.location,
             "d": lambda: self.app.open(DEMO),
             ",": self.app.settings,
             "E": self.report,
@@ -160,25 +189,28 @@ class Shelf:
     def continue_reading(self):
         item = self.db.recent()
         if item:
-            self.open(item)
+            self.app.open(item.path)
         else:
             self.browse()
 
     def open(self, item):
         if item is None:
-            if not self.query and not self.collection and self.filter == "all":
+            if not self.filtered():
                 self.browse()
+            return
+        if self.marked:
+            self.select()
             return
         self.app.open(item.path)
 
-    def browse(self, path: Path | None = None, *, replace=False):
+    def browse(self, path: Path | None = None, *, replace=False, focus=None):
         path = path or self.folder
         if not path.is_dir():
             path = Path.cwd()
+        if not focus and path == self.folder.parent:
+            focus = self.folder
 
         def choose(entry):
-            if entry is None:
-                return
             if entry.is_dir():
                 self.browse(entry, replace=True)
             else:
@@ -187,19 +219,21 @@ class Shelf:
         entries = []
         if path.parent != path:
             entries.append(Choice("..", path.parent, right="Parent"))
+        tracked = set(self.db.roots())
         try:
-            children = [
-                (p.is_dir(), p)
-                for p in path.iterdir()
-                if (self.hidden or not p.name.startswith("."))
-                and (p.is_dir() or formats.supported(p) and p.is_file())
-            ]
-            for folder, child in sorted(children, key=lambda v: (not v[0], v[1].name.casefold())):
+            children = []
+            for child in path.iterdir():
+                if not self.hidden and child.name.startswith("."):
+                    continue
+                folder = child.is_dir()
+                if folder or formats.supported(child) and child.is_file():
+                    children.append((folder, child))
+            for folder, child in sorted(children, key=lambda v: (not v[0], natural(v[1].name))):
                 entries.append(
-                    Choice(
+                    FileChoice(
                         child.name + ("/" if folder else ""),
                         child,
-                        right="Folder" if folder else child.suffix[1:].upper(),
+                        right="Tracked" if child in tracked else "",
                     )
                 )
         except OSError as exc:
@@ -207,26 +241,35 @@ class Shelf:
             return
         self.folder = path
         self.db.set_setting("folder", str(path))
-        p = Panel(
-            path.name or str(path),
+        p = FileView(
+            str(path),
             "files",
             choose,
             entries,
-            subtitle="Open",
+            subtitle="Find",
+            placeholder="Find by name",
+            message="No matching files. Press Esc to clear the search.",
             footer=[
                 ("Enter", "open"),
-                ("a", "add folder"),
                 ("/", "find"),
-                (".", "hidden"),
+                ("g", "path"),
+                ("e", "actions"),
+                (".", "hide" if self.hidden else "hidden"),
                 ("Esc", "back"),
+                ("?", "more"),
             ],
         )
-        p.index = 1 if len(entries) > 1 and entries[0].label == ".." else 0
+        p.directory = path
+        p.tracked = path in tracked
+        first = int(len(entries) > 1 and entries[0].label == "..")
+        p.index = next((i for i, e in enumerate(entries) if e.value == focus), first)
         p.actions = {
             "left": lambda: self.browse(path.parent, replace=True),
             "backspace": lambda: self.browse(path.parent, replace=True),
             "a": self.add,
+            "R": self.folders,
             ".": self.toggle_hidden,
+            "e": self.context,
             "g": self.location,
             "~": lambda: self.browse(Path.home(), replace=True),
         }
@@ -234,27 +277,55 @@ class Shelf:
 
     def toggle_hidden(self):
         self.hidden = not self.hidden
-        self.browse(replace=True)
+        self.browse(replace=True, focus=self.app.panel.current())
 
     def location(self):
-        def go(value):
-            path = Path(value).expanduser()
-            if not path.is_absolute():
-                path = self.folder / path
-            if path.is_dir():
-                self.browse(path.resolve(), replace=True)
-            else:
-                self.app.open(path)
+        self.app.prompt(
+            "Open path",
+            self.go,
+            placeholder="File or folder",
+            body=f"Relative to {self.folder}",
+            verb="open",
+        )
 
-        self.app.prompt("Open path", go, str(self.folder) + "/", verb="open")
-
-    def add(self):
-        if self.app.panel.tag != "files":
-            self.browse()
+    def go(self, value):
+        value = value.strip()
+        if not value:
             return
-        path = self.folder
+        if value[0] in "'\"" and value.endswith(value[0]):
+            value = value[1:-1]
+        try:
+            path = Path(value).expanduser()
+        except RuntimeError:
+            raise ValueError("Cannot resolve this home directory.") from None
+        if not path.is_absolute():
+            path = self.folder / path
+        if path.is_dir():
+            self.browse(path.resolve(), replace=self.app.panel.tag == "files")
+        else:
+            self.app.open(path)
+
+    def paste(self, text):
+        text = text.strip()
+        if not text:
+            return
+        panel = self.app.panel
+        raw = text.strip("'\"")
+        if panel.tag == "shelf" and not (
+            Path(raw).is_absolute()
+            or raw.startswith(("~", "./", "../"))
+            or (len(raw) <= 255 and (self.folder / raw).exists())
+        ):
+            panel.field = Field()
+            self.app.key("paste", text)
+        else:
+            self.go(text)
+
+    def add(self, path=None):
+        path = path or self.folder
         self.app.confirm(
-            f"Add all books under {path}?",
+            f"Track {path}? Books in this folder and its subfolders stay in place. "
+            "Hidden files and standalone images are skipped.",
             lambda: self.scan([path]),
             "Add folder and track changes",
         )
@@ -264,10 +335,13 @@ class Shelf:
             self.app.say("A scan is already running")
             return
         self.pending = True
-        if not quiet:
-            self.filter = "all"
-            self.collection = None
+        if paths:
+            self.filter, self.collection, self.group = "all", None, None
             self.show()
+        elif self.app.panel.tag == "shelf":
+            self.refresh()
+        elif not quiet:
+            self.app.say("Looking for books…")
 
         async def work():
             try:
@@ -276,14 +350,22 @@ class Shelf:
                 result = await asyncio.to_thread(self.db.scan, paths)
                 self.errors = result.errors
                 if not quiet or result.added or result.moved:
-                    summary = (
-                        f"{result.added} added   {result.updated} updated   {result.moved} moved"
-                    )
-                    if result.missing:
-                        summary += f"   {result.missing} missing"
+                    parts = [
+                        f"{n} {name}"
+                        for name, n in (
+                            ("added", result.added),
+                            ("updated", result.updated),
+                            ("moved", result.moved),
+                            ("missing", result.missing),
+                        )
+                        if n
+                    ]
+                    if paths and len(paths) == 1 and Path(paths[0]).is_dir():
+                        source = Path(paths[0])
+                        parts.insert(0, "Tracking " + (source.name or str(source)))
                     if result.errors:
-                        summary += f"   {len(result.errors)} skipped · E for details"
-                    self.app.say(summary, 5)
+                        parts.append(f"{len(result.errors)} skipped · E for details")
+                    self.app.say("   ".join(parts) or "Library up to date", 5)
             finally:
                 self.pending = False
                 p = self.app.panel
@@ -291,6 +373,8 @@ class Shelf:
                     self.refresh(getattr(p.current(), "id", None))
                 elif p and p.tag == "welcome":
                     self.show()
+                elif p and p.tag == "folders":
+                    self.folders(replace=True)
 
         self.app.run_task(work())
 
@@ -299,25 +383,134 @@ class Shelf:
             "Import report", "\n\n".join(self.errors) or "No errors in the latest scan."
         )
 
-    def folders(self):
+    def folders(self, *, replace=False):
         roots = self.db.roots()
+        items = self.db.items()
+        entries = []
+        for root in roots:
+            count = sum(item.path.is_relative_to(root) for item in items)
+            entries.append(PathChoice(short_path(root), root, right=str(count), keywords=str(root)))
 
-        def choose(path):
-            if path:
-                self.app.confirm(
-                    f"Stop scanning {path}? Books stay in the library.",
-                    lambda: self.db.untrack(path),
-                    "Stop tracking",
+        def stop():
+            path = panel.current()
+            if not path:
+                return
+
+            def untrack():
+                self.db.untrack(path)
+                if panel.parent and panel.parent.tag == "files" and panel.parent.directory == path:
+                    panel.parent.tracked = False
+                if not self.db.roots() and panel.parent and panel.parent.tag == "welcome":
+                    self.welcome()
+                else:
+                    self.folders(replace=True)
+                self.app.say("Stopped tracking " + (path.name or str(path)))
+
+            self.app.confirm(
+                f"Stop scanning {path}? Books stay in the library.", untrack, "Stop tracking"
+            )
+
+        panel = Panel(
+            "Tracked folders",
+            "folders",
+            lambda path: self.scope(group=("Tracked", path)),
+            entries,
+            footer=[
+                ("Enter", "view"),
+                ("o", "add"),
+                ("r", "refresh"),
+                ("D", "stop tracking"),
+                ("Esc", "back"),
+            ]
+            if roots
+            else [("o", "add folder"), ("Esc", "back")],
+            message="Press o to browse, then a inside the folder to track it.",
+            actions={"D": stop, "o": self.browse, "r": self.scan},
+        )
+        self.app.present(panel, replace=replace)
+
+    def select(self):
+        p = self.app.panel
+        if item := p.current():
+            self.marked.symmetric_difference_update({item.id})
+            p.move(1)
+
+    def select_all(self):
+        ids = {e.value.id for e in self.app.panel.entries}
+        self.marked = set() if self.marked == ids else ids
+
+    def selection(self):
+        p = self.app.panel
+        if self.marked:
+            return [e.value for e in p.entries if e.value.id in self.marked]
+        item = p.current()
+        return [item] if item else []
+
+    def context(self):
+        p = self.app.panel
+        current = p.current()
+        if current is None:
+            return
+        if p.tag == "files":
+            entries = [Choice("Open", lambda: p.choose(current), right="Enter")]
+            title = current.name or str(current)
+            if current.is_dir():
+                entries.append(Choice("Add and track this folder", lambda: self.add(current)))
+            else:
+                entries.append(
+                    Choice("Add to library without reading", lambda: self.scan([current]))
                 )
+        else:
+            items = self.selection()
+            title = f"{len(items)} selected" if self.marked else current.meta.title
+            favorite = (
+                "Remove from favorites" if all(b.favorite for b in items) else "Add to favorites"
+            )
+            finished = (
+                "Return to reading"
+                if all(b.status == "finished" for b in items)
+                else "Mark finished"
+            )
+            entries = [
+                Choice("Organize on shelves", self.organize, right="S"),
+                Choice(favorite, self.star, right="*"),
+                Choice(finished, self.finish, right="F"),
+            ]
+            if any(b.status != "new" for b in items):
+                entries.append(Choice("Mark unread…", self.unread))
+            if self.marked:
+                entries.append(Choice("Clear selection", self.marked.clear))
+            else:
+                entries[0:0] = [
+                    Choice("Read", lambda: self.open(current), right="Enter"),
+                    Choice("Book details", self.details, right="i"),
+                ]
+                entries.extend(
+                    [
+                        Choice(
+                            "Show in folder",
+                            lambda: self.browse(current.path.parent, focus=current.path),
+                        ),
+                        Choice("Select for group actions", self.select, right="x"),
+                    ]
+                )
+            entries.append(Choice("Forget from library…", self.remove, right="D"))
 
+        def choose(action):
+            self.app.dismiss()
+            action()
+
+        shortcuts = {
+            e.right: lambda action=e.value: choose(action) for e in entries if len(e.right) == 1
+        }
         self.app.present(
             Panel(
-                "Tracked folders",
-                "folders",
+                title,
+                "actions",
                 choose,
-                [Choice(str(r), r) for r in roots],
-                footer=[("Enter", "stop tracking"), ("Esc", "back")],
-                message="Open a folder with o, then press a to track it.",
+                entries,
+                actions=shortcuts,
+                footer=[("Enter", "choose"), ("Esc", "back")],
             )
         )
 
@@ -325,32 +518,70 @@ class Shelf:
         if item := self.app.panel.current():
             self.app.tools.info(item)
 
+    def updated(self, items, message):
+        self.marked.clear()
+        reader = self.app.reader
+        if reader and any(item.id == reader.item.id for item in items):
+            reader.item = self.db.get(reader.item.id) or reader.item
+        self.refresh(items[0].id)
+        self.app.say(message)
+
     def star(self):
-        if item := self.app.panel.current():
-            self.db.set_favorite(item.id, not item.favorite)
-            self.refresh(item.id)
+        if items := self.selection():
+            add = not all(b.favorite for b in items)
+            self.db.set_favorite([b.id for b in items], add)
+            self.updated(items, "Added to favorites" if add else "Removed from favorites")
 
     def finish(self):
-        if item := self.app.panel.current():
-            self.app.status(item)
-            self.refresh(item.id)
+        if items := self.selection():
+            status = "reading" if all(b.status == "finished" for b in items) else "finished"
+            self.db.set_status([b.id for b in items], status)
+            self.updated(items, "Marked as " + status)
+
+    def unread(self):
+        items = self.selection()
+        if not items:
+            return
+        ids = {b.id for b in items}
+
+        def reset():
+            # Retire an open copy first so a later autosave cannot undo this reset.
+            if self.app.reader and self.app.reader.item.id in ids:
+                self.app.retire()
+            self.db.set_status(ids, "new")
+            self.updated(items, "Marked as unread")
+
+        label = "this book" if len(items) == 1 else f"{len(items)} books"
+        self.app.confirm(
+            f"Reset reading progress for {label}? Notes, bookmarks and reading time stay.",
+            reset,
+            "Mark unread",
+        )
 
     def remove(self):
-        item = self.app.panel.current()
-        if not item:
+        items = self.selection()
+        if not items:
             return
+        ids = {item.id for item in items}
 
         def forget():
-            if self.app.reader and self.app.reader.item.id == item.id:
+            if self.app.reader and self.app.reader.item.id in ids:
                 self.app.retire()
-            self.db.remove(item.id)
+            self.db.remove(ids)
+            self.marked.clear()
+            if self.collection and self.collection not in self.db.shelves():
+                self.collection = None
             self.refresh()
 
-        self.app.confirm(
-            "Forget this book, its progress and all notes? The file stays on disk.",
-            forget,
-            "Forget " + item.meta.title,
-        )
+        if len(items) == 1:
+            question = "Forget this book, its progress and all notes? The file stays on disk."
+            label = "Forget " + items[0].meta.title
+        else:
+            question = (
+                f"Forget {len(items)} books, their progress and all notes? Files stay on disk."
+            )
+            label = f"Forget {len(items)} books"
+        self.app.confirm(question, forget, label)
 
     def sort(self):
         def change(order):
@@ -369,58 +600,123 @@ class Shelf:
             )
         )
 
-    def filters(self):
-        def change(key):
-            if key:
-                self.filter, self.collection = key
-                self.show()
+    def scope(self, status="all", collection=None, group=None):
+        self.filter, self.collection, self.group = status, collection, group
+        self.show()
 
-        options = [Choice(k.capitalize(), (k, None)) for k in FILTER]
-        options.extend(Choice(name, ("all", name), right="Shelf") for name in self.db.shelves())
-        index = next(
-            (i for i, e in enumerate(options) if e.value == (self.filter, self.collection)), 0
+    def filters(self):
+        books = self.db.items()
+        counts = Counter(b.status for b in books)
+        counts.update(
+            all=len(books),
+            favorites=sum(b.favorite for b in books),
+            missing=sum(b.missing for b in books),
         )
+        options = [Choice(k.capitalize(), ("status", k), right=str(counts[k])) for k in FILTER]
+        for key, field in GROUPS.items():
+            if any(field(b) for b in books):
+                options.append(Choice(f"By {key.lower()}…", ("group", key)))
+        for name, members in self.db.memberships().items():
+            options.append(Choice(name, ("shelf", name), right=f"Shelf   {len(members)}"))
+
+        def change(choice):
+            kind, value = choice
+            if kind == "status":
+                self.scope(status=value)
+            elif kind == "shelf":
+                self.scope(collection=value)
+            else:
+                values = Counter(filter(None, map(GROUPS[value], books)))
+                choice_type = PathChoice if value == "Folder" else Choice
+                entries = [
+                    choice_type(str(v), v, right=str(values[v]))
+                    for v in sorted(values, key=lambda v: natural(str(v)))
+                ]
+
+                def choose(v):
+                    self.scope(group=(value, v))
+
+                index = next(
+                    (i for i, e in enumerate(entries) if self.group == (value, e.value)), 0
+                )
+                self.app.present(Panel(value, "group", choose, entries, index=index))
+
+        active = ("status", self.filter)
+        if self.collection:
+            active = ("shelf", self.collection)
+        elif self.group:
+            active = ("group", self.group[0])
+        index = next((i for i, e in enumerate(options) if e.value == active), 0)
         self.app.present(Panel("Show", "filters", change, options, index=index))
 
     def organize(self, item=None):
-        item = item or self.app.panel.current()
-        if not item:
+        items = [item] if item else self.selection()
+        if not items:
             return
+        ids = {b.id for b in items}
+        memberships = self.db.memberships()
 
-        def save(name):
-            if name.strip():
-                self.db.set_shelf(item.id, name)
-                self.app.dismiss()
-                self.app.say("Added to " + name)
-
-        def change(value):
-            if value is None:
+        def save(name, member=True):
+            if not name.strip():
                 return
-            if not value:
-                self.app.prompt("New shelf", save, placeholder="Shelf name")
-                return
-            member = value in assigned
-            self.db.set_shelf(item.id, value, not member)
-            if member and self.collection == value and value not in self.db.shelves():
+            self.db.set_shelf(ids, name, member)
+            self.marked.clear()
+            if not member and self.collection == name and name not in self.db.shelves():
                 self.collection = None
             self.app.dismiss()
-            self.app.say(("Removed from " if member else "Added to ") + value)
+            self.app.say(("Added to " if member else "Removed from ") + name)
 
-        assigned = self.db.shelves(item.id)
-        options = [
-            Choice(name, name, right="✓" if name in assigned else "") for name in self.db.shelves()
-        ]
+        def change(name):
+            if name:
+                save(name, not ids.issubset(memberships[name]))
+            else:
+                self.app.prompt("New shelf", save, placeholder="Shelf name")
+
+        def rename():
+            if name := panel.current():
+
+                def submit(value):
+                    new = self.db.rename_shelf(name, value)
+                    if self.collection == name:
+                        self.collection = new
+                    self.app.dismiss()
+                    self.app.say("Renamed to " + new)
+
+                self.app.prompt("Rename shelf", submit, value=name, verb="rename")
+
+        def remove_shelf():
+            if name := panel.current():
+
+                def remove():
+                    self.db.remove_shelf(name)
+                    if self.collection == name:
+                        self.collection = None
+                    self.app.dismiss()
+                    self.app.say("Removed shelf " + name)
+
+                self.app.confirm(
+                    f"Remove “{name}”? Books, notes and reading progress stay in your library.",
+                    remove,
+                    "Remove shelf",
+                )
+
+        options = []
+        for name, members in memberships.items():
+            n = len(ids & members)
+            state = "✓" if n == len(ids) else f"{n} of {len(ids)}" if n else ""
+            options.append(Choice(name, name, right=state))
         options.append(Choice("Create a shelf…", ""))
-        self.app.present(
-            Panel(
-                "Shelves",
-                "organize",
-                change,
-                options,
-                subtitle=item.meta.title,
-                footer=[("Enter", "add or remove"), ("/", "find"), ("Esc", "back")],
-            )
+        index = next((i for i, e in enumerate(options) if e.value == self.collection), 0)
+        panel = ShelfMenu(
+            "Shelves",
+            "organize",
+            change,
+            options,
+            index=index,
+            subtitle=items[0].meta.title if len(items) == 1 else f"{len(items)} books",
+            actions={"r": rename, "D": remove_shelf},
         )
+        self.app.present(panel)
 
     def stats(self):
         books = self.db.items()
@@ -453,6 +749,13 @@ class Shelf:
             Choice("Read again", lambda: self.again(r)),
             Choice("Stay here", self.app.dismiss),
         ]
+        if r.book.backmatter and r.pos < r.book.backmatter:
+
+            def license_text():
+                r.move_to(r.book.backmatter, True)
+                self.app.dismiss()
+
+            options.append(Choice("Read license", license_text))
         if r.item.meta.series:
             series = [
                 b for b in self.db.items(sort="series") if b.meta.series == r.item.meta.series
@@ -477,5 +780,5 @@ class Shelf:
     def again(self, r):
         self.db.set_status(r.item.id, "reading")
         r.item = self.db.get(r.item.id)
-        r.move_to(Position(), True)
+        r.move_to(r.book.start or Position(), True)
         self.app.panel = None
