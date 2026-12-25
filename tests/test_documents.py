@@ -224,8 +224,10 @@ def test_natural_sort_metadata_and_lazy_comic_decoding(tmp_path, ext):
     else:
         try:
             import libarchive
-        except (ImportError, OSError, TypeError):
+        except (ImportError, OSError, TypeError, AttributeError):
             pytest.skip("Optional libarchive unavailable")
+        if "7zip" not in libarchive.ffi.WRITE_FORMATS:
+            pytest.skip("The installed libarchive cannot create 7z fixtures")
         with libarchive.file_writer(str(path), "7zip") as archive:
             for key, data in content.items():
                 archive.add_file_from_memory(key, len(data), data)
@@ -429,9 +431,12 @@ def test_real_stored_cbr(tmp_path):
     import zlib
 
     try:
-        import libarchive  # noqa: F401
-    except (ImportError, OSError, TypeError):
+        import libarchive
+    except (ImportError, OSError, TypeError, AttributeError):
         pytest.skip("Optional libarchive unavailable")
+
+    if "rar" not in libarchive.ffi.READ_FORMATS:
+        pytest.skip("The installed libarchive lacks RAR support")
 
     def header(kind, flags, payload):
         body = struct.pack("<BHH", kind, flags, len(payload) + 7) + payload
@@ -483,3 +488,57 @@ def test_calibre_end_to_end(tmp_path):
         assert "swifts" in " ".join(b.text for section in book.sections for b in section.blocks)
     finally:
         book.close()
+
+
+@pytest.mark.skipif(not shutil.which("antiword"), reason="Optional antiword absent")
+def test_antiword_end_to_end(tmp_path):
+    # Word 2 stores the text directly after its 512-byte file information block.
+    body = b"From a historic manuscript.\r"
+    doc = bytearray(2048)
+    struct.pack_into("<HH", doc, 0, 0xA5DB, 0x002D)
+    struct.pack_into("<III", doc, 0x18, 512, 512 + len(body), len(doc))
+    struct.pack_into("<I", doc, 0x34, len(body))
+    doc[512 : 512 + len(body)] = body
+    path = tmp_path / "letter.doc"
+    path.write_bytes(doc)
+    assert open_book(path).sections[0].blocks[0].text == "From a historic manuscript."
+
+
+@pytest.mark.skipif(not shutil.which("tesseract"), reason="Optional Tesseract absent")
+@pytest.mark.asyncio
+async def test_tesseract_reads_a_raster_in_the_reader(tmp_path):
+    import asyncio
+    import subprocess
+
+    from PIL import ImageDraw, ImageFont
+
+    from peruse.app import App
+    from peruse.library import Library
+
+    langs = await asyncio.to_thread(
+        subprocess.run, ["tesseract", "--list-langs"], capture_output=True, timeout=15, check=True
+    )
+    if b"eng" not in langs.stdout.splitlines():
+        pytest.skip("Tesseract English language data not installed")
+
+    path = tmp_path / "scan.png"
+    raster = Image.new("RGB", (1120, 220), "white")
+    ImageDraw.Draw(raster).text(
+        (60, 55), "MOUNTAIN RIVER", font=ImageFont.load_default(size=85), fill="black"
+    )
+    raster.save(path)
+    with Library(tmp_path / "library") as db:
+        db.set_setting("introduced", True)
+        app = App(db)
+        try:
+            app.start(path)
+            while app.jobs:
+                await asyncio.gather(*app.jobs)
+            app.draw(84, 24)
+            assert app.reader.picture is not None
+            app.tools.recognize()
+            while app.jobs:
+                await asyncio.gather(*app.jobs)
+            assert "MOUNTAIN RIVER" in app.panel.body.upper()
+        finally:
+            await app.shutdown()

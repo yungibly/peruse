@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from dataclasses import field as factory
 from typing import Any
@@ -98,7 +98,7 @@ class Panel:
     title: str
     tag: str
     choose: Callable[[Any], None] | None = None
-    entries: list[Choice] = factory(default_factory=list)
+    entries: Sequence[Choice] = factory(default_factory=list)
     footer: Hints = factory(
         default_factory=lambda: [("Enter", "choose"), ("/", "filter"), ("Esc", "back")]
     )
@@ -116,7 +116,7 @@ class Panel:
     limit: int = 0
     parent: Panel | None = None
 
-    def options(self) -> list[Choice]:
+    def options(self) -> Sequence[Choice]:
         if self.filtered and self.field and self.field.value.strip():
             q = self.field.value
             return [
@@ -170,15 +170,11 @@ class Panel:
             for line in rows[self.index : self.index + self.page_size]:
                 out.put(y, left, line.text)
                 y += 1
-            if self.limit and bottom > y - 1:
-                out.put(
-                    bottom,
-                    left,
-                    f"{self.index + 1}–{self.index + self.page_size} of {len(rows)}",
-                    "muted",
-                )
+            if self.limit and out.h >= 16 and width > 44:
+                indicator = f"{self.index + 1}–{self.index + self.page_size} of {len(rows)}"
+                out.put(bottom, left + width - len(indicator), indicator, "muted")
         elif options:
-            detail = out.h >= 15 and any(e.detail for e in options)
+            detail = self.tag != "search" and out.h >= 15 and any(e.detail for e in options)
             stride = 2 if detail else 1
             self.page_size = max(1, (bottom - y) // stride)
             self.limit = len(options) - 1

@@ -131,6 +131,10 @@ class Terminal:
                 try:
                     while self.app.running:
                         self.app.tick()
+                        if os.name == "nt" and self.screen:
+                            size = self.out.get_size()
+                            if (self.screen.w, self.screen.h) != (size.columns, size.rows):
+                                self.app.changed.set()
                         if self.app.changed.is_set() or not self.keys.empty():
                             self.app.changed.clear()
                             if not self.keys.empty():

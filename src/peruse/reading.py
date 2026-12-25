@@ -32,6 +32,7 @@ class Preferences:
     spread: bool = False
     compact: bool = False
     illustrations: bool = True
+    justify: bool = False
     footer: bool = True
     mouse: bool = True
     minutes: bool = False
@@ -75,6 +76,7 @@ class Reading:
         self.anchor: int | None = None
         self.word: int | None = None
         self.first_word: int | None = None
+        self.fixed_selection = None
         self.toc = sorted(book.toc, key=lambda e: e.pos)
         if not self.toc:
             self.toc = [
@@ -207,6 +209,8 @@ class Reading:
     def start_selection(self):
         self.automatic = False
         self.select = self.match_line()
+        self.fixed_selection = None
+        self.match = None
         self.first_word = self.word = self.anchor = None
 
     def words(self, i: int):
@@ -235,6 +239,8 @@ class Reading:
             self.word = max(0, min(len(words) - 1, self.word + delta))
 
     def selection(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        if self.fixed_selection and self.select is not None:
+            return self.fixed_selection
         i = self.select if self.select is not None else self.match_line()
         j = self.anchor if self.anchor is not None else i
 
@@ -281,7 +287,59 @@ class Reading:
             return f"{minutes} min left"
         return f"{minutes // 60}h {minutes % 60:02d}m left"
 
-    def draw(self, out: Screen):
+    def _source_selection(self):
+        def source(row_index, column):
+            row = self.rows[row_index]
+            return Position(row.pos.section, row.pos.block, row.pos.offset + column)
+
+        return tuple(source(*point) for point in self.selection())
+
+    def _restore_selection(self, positions):
+        def screen_point(pos, end):
+            for i, row in enumerate(self.rows):
+                if (pos.section, pos.block) != (row.pos.section, row.pos.block):
+                    continue
+                if (
+                    row.pos.offset < pos.offset <= row.end
+                    if end
+                    else row.pos.offset <= pos.offset < row.end
+                ):
+                    return i, pos.offset - row.pos.offset
+            return None
+
+        start = screen_point(positions[0], False)
+        end = screen_point(positions[1], True)
+        if start is None or end is None:
+            return False
+        self.fixed_selection = (start, end)
+        backwards = self.anchor is not None and self.select < self.anchor
+        focus, anchor = (start, end) if backwards else (end, start)
+        self.select = focus[0]
+        if self.anchor is not None:
+            self.anchor = anchor[0]
+        if self.word is not None:
+
+            def word_at(point):
+                words = self.words(point[0])
+                return next(
+                    (
+                        i
+                        for i, (a, b) in enumerate(words)
+                        if (a < point[1] <= b if point == end else a <= point[1] < b)
+                    ),
+                    0,
+                )
+
+            self.word = word_at(focus)
+            if self.first_word is not None:
+                self.first_word = word_at(anchor)
+        return True
+
+    def draw(self, out: Screen, *, restore=None):
+        xs, width, top, height = geometry(out.w, out.h, self.prefs.width, self.prefs.spread)
+        resized = (self.layout.width, self.height, self.columns) != (width, height, len(xs))
+        if restore is None and resized and self.select is not None and self.rows:
+            restore = self._source_selection()
         self.links, self.rows = [], []
         if self.picture:
             self.viewer.draw(out, self.picture)
@@ -296,7 +354,6 @@ class Reading:
                 if out.w > 54:
                     out.put(out.h - 1, out.w - 33, "+ − zoom   arrows pan   Esc back", "muted")
             return
-        xs, width, top, height = geometry(out.w, out.h, self.prefs.width, self.prefs.spread)
         if (width, self.prefs.compact) != (self.layout.width, self.layout.compact):
             self.layout = Layout(self.book, width, self.prefs.compact)
             self.visited.clear()
@@ -321,6 +378,29 @@ class Reading:
                 if row is not None and row.text:
                     visible.append((row, top + i, x))
                     self.rows.append(row)
+        if self.match:
+            hit, _ = self.match
+            if self.pos != hit and not any(
+                row.pos <= hit < Position(row.pos.section, row.pos.block, row.end)
+                for row in self.rows
+            ):
+                # A small resize can move the hit below the surrounding context.
+                # No rows have been drawn yet. Retry once at its source offset.
+                self.pos = hit
+                self.dirty = True
+                self.draw(out)
+                return
+        cleared = False
+        if restore and not self._restore_selection(restore):
+            if self.pos != restore[0]:
+                self.pos = restore[0]
+                self.dirty = True
+                self.draw(out, restore=restore)
+                return
+            # The selection itself no longer fits. Don't silently annotate
+            # unrelated lines just because the terminal was made smaller.
+            self.select = self.anchor = self.fixed_selection = None
+            cleared = True
         if self.select is not None:
             self.select = min(self.select, max(0, len(visible) - 1))
             if self.anchor is not None:
@@ -353,6 +433,8 @@ class Reading:
                     ("Esc", "back"),
                 ],
             )
+        elif cleared:
+            out.centered(out.h - 1, "Selection no longer fits", "muted")
         elif self.prefs.footer:
             self._footer(out, xs[0], xs[-1] + width)
 
@@ -431,6 +513,20 @@ class Reading:
                 boundaries.add(a)
             if pos.offset < b < row.end:
                 boundaries.add(b)
+        # Only expand ordinary prose. Never stretch the last line of a
+        # paragraph or make a gap more than twice its original width.
+        gaps = set()
+        if (
+            self.prefs.justify
+            and block.kind == "p"
+            and row.end < len(block.text)
+            and block.text[row.end] != "\n"
+        ):
+            deficit = end - x - cells(row.text)
+            spaces = [i + pos.offset for i, c in enumerate(row.text) if c == " "]
+            n = len(spaces)
+            if 0 < deficit <= n:
+                gaps = {spaces[int(n * (i + 0.5) / deficit)] + 1 for i in range(deficit)}
         bounds = sorted(boundaries)
         for a, b in itertools.pairwise(bounds):
             style, action = base, None
@@ -440,4 +536,6 @@ class Reading:
                     if link:
                         action = ("link", link)
             text = row.text[a - pos.offset : b - pos.offset]
+            if gaps:
+                text = "".join(c + (" " if i + 1 in gaps else "") for i, c in enumerate(text, a))
             x = out.put(y, x, text, style, end - x, action)

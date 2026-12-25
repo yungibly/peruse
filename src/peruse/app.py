@@ -110,7 +110,7 @@ class App:
             self.panel = None
             self.db.mark_opened(reader.item.id)
             reader.item = self.db.get(reader.item.id)
-            if not self.db.setting("introduced", False):
+            if self.prefs.footer and not self.db.setting("introduced", False):
                 self.say("Space next   Tab library   ? controls   q quit", 5)
                 self.db.set_setting("introduced", True)
 
@@ -258,6 +258,7 @@ class App:
             ("theme", "Colors"),
             ("width", "Column width"),
             ("compact", "Compact paragraphs"),
+            ("justify", "Justify prose"),
             ("spread", "Two columns at 100+ cells"),
             ("illustrations", "Inline illustrations"),
             ("footer", "Show progress"),
@@ -394,6 +395,10 @@ class App:
                         self.shelf.query = ""
                         self.shelf.refresh()
                 return
+            if key == "tab" and tag == "shelf":
+                p.field = None
+                self.shelf.refresh()
+                return
             if key == "c-r" and tag == "search":
                 self.tools.pattern = not self.tools.pattern
                 self.tools.search_changed()
@@ -411,9 +416,12 @@ class App:
         if key == "q" and tag == "shelf":
             self.running = False
         elif (
-            key == "escape" and tag == "shelf" and (self.shelf.query or self.shelf.filter != "all")
+            key == "escape"
+            and tag == "shelf"
+            and (self.shelf.query or self.shelf.collection or self.shelf.filter != "all")
         ):
             self.shelf.filter = "all"
+            self.shelf.collection = None
             self.shelf.show()
         elif key in {"escape", "q"} or key == "tab" and tag == "shelf":
             self.dismiss()
@@ -439,7 +447,7 @@ class App:
             elif p.body:
                 self.dismiss()
         elif key == "/" and tag not in {"message", "footnote", "confirm", "settings"}:
-            p.field = Field()
+            p.field = Field(self.shelf.query if tag == "shelf" else "")
             p.index = 0
             if tag == "shelf":
                 self.shelf.refresh()
@@ -469,6 +477,8 @@ class App:
     def reader_key(self, key):
         r, t = self.reader, self.tools
         if r.select is not None:
+            if key in {"up", "down", "j", "k", "left", "right", "h", "l", "w", " "}:
+                r.fixed_selection = None
             if key in {"escape", "v", "q"}:
                 r.select = r.anchor = None
             elif key in {"up", "k", "down", "j"}:
@@ -506,6 +516,9 @@ class App:
             if r.picture.key and key in {" ", "backspace", "pagedown", "pageup"}:
                 r.picture = None
                 return
+        if key == "escape" and r.match:
+            r.match = None
+            return
         if key in {"?", ":", "f1"}:
             self.help("picture" if r.picture else "reader")
             return
@@ -560,6 +573,8 @@ class App:
             t.marks()
         elif key == "d":
             t.lookup()
+        elif key == "S":
+            self.shelf.organize(r.item)
         elif key == "F":
             self.status(r.item)
         elif key == "*":

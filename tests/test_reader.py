@@ -193,3 +193,69 @@ async def test_word_and_search_selection(app, tmp_path):
     assert "kettle" in keys(app, "a")
     keys(app, *"house", "enter")
     assert any("kettle" in m.text and m.note == "house" for m in app.reader.marks)
+
+
+async def test_custom_collection_and_stable_sort(app, tmp_path):
+    for title in ["Ash", "Birch", "Cedar"]:
+        path = tmp_path / (title + ".md")
+        path.write_text("# " + title, encoding="utf8")
+        app.db.add(path)
+    app.start()
+    app.draw(84, 24)
+    assert app.panel.current().meta.title == "Cedar"
+    keys(app, "s", "j", "enter")
+    assert app.panel.current().meta.title == "Cedar"
+    keys(app, "S", "enter", *"Field notes", "enter", "f", "end", "enter")
+    assert len(app.panel.options()) == 1 and "Field notes" in app.panel.title
+    assert "1 shelf" in keys(app, "I")
+    keys(app, "escape", "escape")
+    assert len(app.panel.options()) == 3
+
+
+async def test_active_match_stays_visible_after_resize(app, tmp_path):
+    app.start(DEMO)
+    await settle(app)
+    keys(app, "/", *"stitches", "enter")
+    await settle(app)
+    screen = app.draw(20, 6)
+    assert "stitches" in screen.text()
+    app.key("a")
+    assert "stitches" in app.panel.body
+
+
+async def test_justification_never_changes_source_or_copy(app, tmp_path):
+    app.start(DEMO)
+    await settle(app)
+    app.prefs.justify = True
+    keys(app, "v", "down")
+    r = app.reader
+    raw = r.rows[1].text
+    assert r.quote()[1] == raw
+    assert len(app.draw(84, 24).text().splitlines()[3].strip()) == 68
+
+
+async def test_selection_survives_resize_in_source_coordinates(app, tmp_path):
+    app.start(DEMO)
+    await settle(app)
+    keys(app, "v", "down", "right", "right", " ", "right")
+    r = app.reader
+    before = r.quote()
+    assert before[1] == "nine minutes"
+    for width, height in [(35, 16), (21, 8), (104, 36)]:
+        app.draw(width, height)
+        assert r.quote() == before
+    keys(app, "enter")
+    assert r.marks[0].text == "nine minutes"
+
+
+async def test_picture_key_ignores_other_links(app, tmp_path):
+    Image.new("RGB", (40, 60), "red").save(tmp_path / "pic.png")
+    path = tmp_path / "mixed.md"
+    path.write_text(
+        "# Hello\n\n![Sunrise](pic.png)\n\n[Site](https://example.org)", encoding="utf8"
+    )
+    app.start(path)
+    await settle(app)
+    assert len(app.reader.links) == 2
+    keys(app, "p")
+    assert app.panel is None and app.reader.picture

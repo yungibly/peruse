@@ -39,6 +39,7 @@ class Shelf:
         if self.order not in ORDER:
             self.order = "recent"
         self.filter = "all"
+        self.collection = None
         self.query = ""
         self.pending = False
         self.errors: list[str] = []
@@ -50,6 +51,7 @@ class Shelf:
         self.query = query
         if query:
             self.filter = "all"
+            self.collection = None
         panel = Panel(
             "Library",
             "shelf",
@@ -70,6 +72,8 @@ class Shelf:
         panel.actions = {
             "o": self.browse,
             "s": self.sort,
+            "S": self.organize,
+            "I": self.stats,
             "f": self.filters,
             "*": self.star,
             "i": self.details,
@@ -86,8 +90,6 @@ class Shelf:
         }
         self.app.present(panel, root=True)
         self.refresh(focus)
-        if not panel.entries and not self.pending and not query and self.filter == "all":
-            panel.footer = [("Enter", "browse"), ("d", "sample"), ("?", "help"), ("q", "quit")]
 
     def refresh(self, focus=None):
         p = self.app.panel
@@ -95,16 +97,16 @@ class Shelf:
             return
         if p.field is not None:
             self.query = p.field.value
-        items = self.db.items(self.query[:512], self.order, self.filter)
+        items = self.db.items(self.query[:512], self.order, self.filter, self.collection)
         p.entries = [as_choice(item) for item in items]
         p.index = min(p.index, max(0, len(items) - 1))
         if focus:
             p.index = next((i for i, b in enumerate(items) if b.id == focus), p.index)
-        title = "Library" if self.filter == "all" else self.filter.capitalize()
+        title = self.collection or ("Library" if self.filter == "all" else self.filter.capitalize())
         p.title = f"{title}   {len(items)}" if items else title
         p.subtitle = "Scanning…" if self.pending else self.order.capitalize()
         if p.field is not None:
-            p.footer = [("Enter", "read"), ("↑ ↓", "select"), ("Esc", "clear")]
+            p.footer = [("Enter", "read"), ("Tab", "keep results"), ("Esc", "clear")]
         else:
             p.footer = [
                 ("Enter", "read"),
@@ -116,7 +118,7 @@ class Shelf:
             ]
         if self.pending:
             p.message = "Looking for books…"
-        elif self.query or self.filter != "all":
+        elif self.query or self.collection or self.filter != "all":
             p.message = "No books match. Press Esc to reset."
         elif not items:
             p.title = "Peruse"
@@ -133,7 +135,7 @@ class Shelf:
 
     def open(self, item):
         if item is None:
-            if not self.query and self.filter == "all":
+            if not self.query and not self.collection and self.filter == "all":
                 self.browse()
             return
         self.app.open(item.path)
@@ -233,6 +235,7 @@ class Shelf:
         self.pending = True
         if not quiet:
             self.filter = "all"
+            self.collection = None
             self.show()
 
         async def work():
@@ -336,18 +339,76 @@ class Shelf:
     def filters(self):
         def change(key):
             if key:
-                self.filter = key
+                self.filter, self.collection = key
                 self.show()
 
+        options = [Choice(k.capitalize(), (k, None)) for k in FILTER]
+        options.extend(Choice(name, ("all", name), right="Shelf") for name in self.db.shelves())
+        index = next(
+            (i for i, e in enumerate(options) if e.value == (self.filter, self.collection)), 0
+        )
+        self.app.present(Panel("Show", "filters", change, options, index=index))
+
+    def organize(self, item=None):
+        item = item or self.app.panel.current()
+        if not item:
+            return
+
+        def save(name):
+            if name.strip():
+                self.db.set_shelf(item.id, name)
+                self.app.dismiss()
+                self.app.say("Added to " + name)
+
+        def change(value):
+            if value is None:
+                return
+            if not value:
+                self.app.prompt("New shelf", save, placeholder="Shelf name")
+                return
+            member = value in assigned
+            self.db.set_shelf(item.id, value, not member)
+            if member and self.collection == value and value not in self.db.shelves():
+                self.collection = None
+            self.app.dismiss()
+            self.app.say(("Removed from " if member else "Added to ") + value)
+
+        assigned = self.db.shelves(item.id)
+        options = [
+            Choice(name, name, right="✓" if name in assigned else "") for name in self.db.shelves()
+        ]
+        options.append(Choice("Create a shelf…", ""))
         self.app.present(
             Panel(
-                "Show",
-                "filters",
+                "Shelves",
+                "organize",
                 change,
-                [Choice(k.capitalize(), k) for k in FILTER],
-                index=FILTER.index(self.filter),
+                options,
+                subtitle=item.meta.title,
+                footer=[("Enter", "add or remove"), ("/", "find"), ("Esc", "back")],
             )
         )
+
+    def stats(self):
+        books = self.db.items()
+        counts = [sum(b.status == state for b in books) for state in ("new", "reading", "finished")]
+        mins = int(sum(item.seconds for item in books) // 60)
+        count = len(self.db.shelves())
+        marks = len(self.db.annotations())
+        text = [
+            f"{len(books)} {'book' if len(books) == 1 else 'books'}   ·   {count} {'shelf' if count == 1 else 'shelves'}",
+            f"{counts[0]} unread   ·   {counts[1]} in progress   ·   {counts[2]} finished",
+            f"{mins // 60}h {mins % 60:02d}m read   ·   {marks} {'mark' if marks == 1 else 'marks'}",
+        ]
+        recent = [b for b in books if b.status == "reading" and not b.missing][:5]
+        if recent:
+            text.extend(
+                [
+                    "In progress",
+                    "\n".join(f"{round(100 * b.progress)}%   {b.meta.title}" for b in recent),
+                ]
+            )
+        self.app.message("Reading overview", "\n\n".join(text))
 
     def completed(self):
         r = self.app.reader

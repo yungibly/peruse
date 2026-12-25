@@ -144,7 +144,7 @@ class _Archive:
     def _stream(self):
         try:
             import libarchive
-        except (ImportError, OSError, TypeError) as exc:
+        except (ImportError, OSError, TypeError, AttributeError) as exc:
             raise BookError("CBR and CB7 need libarchive and the 'comics' extra.") from exc
         with self.path.open("rb") as f:
             if not f.read(8).startswith((b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c")):

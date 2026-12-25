@@ -163,3 +163,15 @@ def test_heading_and_single_orphan_move_together():
     layout = Layout(book, 20)
     page = layout.page(Position(), 7)
     assert page.after == Position(0, 1)
+
+
+def test_late_search_and_illustration_captions():
+    book = Book(
+        Metadata("Test"),
+        [Section("s", [Block("Prince " * 3100), Block("A square with width", "image")])],
+    )
+    hits = find(book, "prince", False, threading.Event())
+    assert len(hits) == 3100
+    assert hits.nearest(Position(0, 0, 3000 * 7)) == 3000
+    assert hits[-1].pos.offset == 3099 * 7
+    assert find(book, "square", False, threading.Event())[0].pos == Position(0, 1, 2)

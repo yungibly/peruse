@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import threading
 import webbrowser
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -17,6 +18,25 @@ from .model import BookError, Position
 from .panels import Choice, Field, Panel
 from .pictures import Picture
 from .reading import Link
+
+
+class Results(Sequence[Choice]):
+    def __init__(self, hits, reader):
+        self.hits, self.reader = hits, reader
+
+    def __len__(self):
+        return len(self.hits)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        hit = self.hits[index]
+        right = (
+            f"p. {hit.pos.section + 1}"
+            if self.reader.book.page
+            else f"{round(100 * self.reader.progress.fraction(hit.pos))}%"
+        )
+        return Choice(hit.snippet, index, right=right)
 
 
 class ReadTools:
@@ -36,12 +56,14 @@ class ReadTools:
         here = self.r and self.r.item.id == item.id
         seconds = item.seconds + (self.r.elapsed if here else 0)
         elapsed = f"{int(seconds // 3600)}h {int(seconds // 60) % 60}m"
+        total = len(self.db.annotations(item.id))
         data = [
             meta.author,
             f"{meta.series} {meta.number}".strip(),
             "   ·   ".join(filter(None, [meta.publisher, meta.date, meta.language])),
             meta.description[:4000],
-            f"{elapsed} read   ·   {len(self.db.annotations(item.id))} marks",
+            "   ·   ".join(self.db.shelves(item.id)),
+            f"{elapsed} read   ·   {total} {'mark' if total == 1 else 'marks'}",
         ]
         if here:
             data.append(f"{self.r.chapter}   ·   {self.r.estimate()}")
@@ -138,8 +160,24 @@ class ReadTools:
             await asyncio.sleep(0.09)
             if stop.is_set() or self.app.panel is not p:
                 return
+            loop = asyncio.get_running_loop()
+
+            def update(count, hits):
+                if not stop.is_set() and self.app.panel is p:
+                    p.message = (
+                        f"Searching…   {count} / {len(r.book.sections)}   ·   {hits} matches"
+                    )
+                    self.app.changed.set()
+
             try:
-                results = await asyncio.to_thread(find, r.book, query, self.pattern, stop)
+                results = await asyncio.to_thread(
+                    find,
+                    r.book,
+                    query,
+                    self.pattern,
+                    stop,
+                    lambda count, hits: loop.call_soon_threadsafe(update, count, hits),
+                )
             except BookError as e:
                 if not stop.is_set():
                     p.message, self.pending = str(e), False
@@ -147,21 +185,9 @@ class ReadTools:
             if stop.is_set() or self.app.panel is not p:
                 return
             self.pending = False
-            p.entries = [
-                Choice(
-                    hit.snippet,
-                    i,
-                    right=f"{round(100 * r.progress.fraction(hit.pos))}%",
-                    keywords="",
-                )
-                for i, hit in enumerate(results)
-            ]
+            p.entries = Results(results, r)
             p.message = "No matches"
-            if len(results) >= 2000:
-                p.subtitle = "First 2,000"
-            else:
-                p.subtitle = ""
-            p.index = next((i for i, hit in enumerate(results) if hit.pos >= r.pos), 0)
+            p.index = results.nearest(r.pos)
             r.results, r.query, r.result = results, query, -1
             if p.selected:
                 self.found(p.current())
@@ -230,14 +256,14 @@ class ReadTools:
         else:
             self.app.message("Link", link.href)
 
-    def links(self):
-        links = self.r.links
+    def links(self, images=False):
+        links = [link for link in self.r.links if not images or link.image]
         if len(links) == 1:
             self.follow(links[0])
         elif links:
             self.app.present(
                 Panel(
-                    "Links on this page",
+                    "Illustrations" if images else "Links on this page",
                     "links",
                     self.follow,
                     [
@@ -255,7 +281,11 @@ class ReadTools:
                 )
             )
         else:
-            self.app.say("No links or illustrations on this page")
+            self.app.say(
+                "No illustrations on this page"
+                if images
+                else "No links or illustrations on this page"
+            )
 
     def picture(self):
         if self.r.picture:
@@ -264,7 +294,7 @@ class ReadTools:
             self.r.explicit_page = True
             self.r.picture = Picture(self.r.pos.section)
         else:
-            self.links()
+            self.links(images=True)
 
     def _reload_marks(self):
         if self.r:
@@ -273,8 +303,19 @@ class ReadTools:
     def annotate(self, kind):
         r = self.r
         pos, text = r.quote()
+        if r.match and r.select is None:
+            hit, length = r.match
+            # A long phrase may span several display rows.
+            block = r.layout.block(hit)
+            if (
+                hit.section != pos.section
+                or hit.block != pos.block
+                or not pos.offset <= hit.offset
+                or pos.offset + len(text) < hit.offset + length
+            ):
+                pos, text = hit, clean(block.text[hit.offset : hit.offset + length])
         if kind == "bookmark":
-            pos = pos if r.match else r.pos
+            pos = r.match[0] if r.match else r.pos
             existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
             if existing:
                 self.db.delete_annotation(existing.id)

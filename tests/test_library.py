@@ -269,6 +269,28 @@ def test_move_and_distinct_copies_keep_history(shelf, tmp_path):
     assert shelf.items("renamed") == []
 
 
+@pytest.mark.parametrize("destination", ["a-first.txt", "z-last.txt"])
+def test_rename_with_new_book_at_old_path(shelf, tmp_path, destination):
+    folder = tmp_path / "collection"
+    path = book(folder / "current.txt", "Original")
+    shelf.scan([folder])
+    item = shelf.find(path)
+    shelf.set_shelf(item.id, "Remember")
+    shelf.save(item.id, Position(8), 0.5, 90)
+    note = shelf.annotate(item.id, "note", Position(8), note="Keep with original")
+    moved = path.rename(folder / destination)
+    book(path, "Replacement")
+    assert shelf.scan() == Scan(added=1, moved=1)
+    assert shelf.find(moved).id == item.id
+    assert shelf.find(moved).pos == Position(8)
+    assert shelf.annotations(item.id) == [note]
+    assert shelf.items(shelf="Remember") == [shelf.find(moved)]
+    replacement = shelf.find(path)
+    assert replacement.meta.title == "Replacement"
+    assert replacement.status == "new" and replacement.seconds == 0
+    assert not shelf.annotations(replacement.id) and not shelf.shelves(replacement.id)
+
+
 def test_missing_reappearance_and_prune(shelf, tmp_path):
     old = shelf.add(book(tmp_path / "old.txt", "old"))
     new = shelf.add(book(tmp_path / "new.txt", "new"))
@@ -280,6 +302,7 @@ def test_missing_reappearance_and_prune(shelf, tmp_path):
     assert shelf.recent() == shelf.get(old.id)
     assert shelf.scan() == Scan(missing=1)
     moved.rename(new.path)
+    assert shelf.recent().id == new.id and not shelf.recent().missing
     assert shelf.prune() == 0
     assert shelf.annotations(new.id)[0].note == "Don't lose me"
     new.path.rename(moved)
@@ -396,6 +419,46 @@ def test_scan_can_read_metadata_while_the_ui_saves(shelf, tmp_path, monkeypatch)
     assert refreshed.meta.title == "Revised title"
     assert refreshed.pos == Position(3) and refreshed.seconds == 42
     assert shelf.annotations(item.id) == [note]
+
+
+def test_another_instance_can_organize_the_current_book(shelf, tmp_path):
+    item = shelf.add(book(tmp_path / "shared.txt"))
+    shelf.mark_opened(item.id)
+    with Library(shelf.home) as other:
+        other.set_shelf(item.id, "Read next")
+        other.set_favorite(item.id, True)
+        other.save(item.id, Position(1), 0.1, 3)
+        other.set_status(item.id, "finished")
+        mark = other.annotate(item.id, "bookmark", Position(1))
+        shelf.save(item.id, Position(2), 0.25, 7)
+        current = other.items(shelf="Read next")[0]
+        assert current.favorite and current.status == "finished" and current.seconds == 10
+        assert current.pos == Position(2) and shelf.annotations(item.id) == [mark]
+        other.set_status(item.id, "reading")
+        assert shelf.get(item.id).progress == 0.25
+
+
+def test_forgetting_during_refresh_cannot_resurrect_a_book(shelf, tmp_path, monkeypatch):
+    folder = tmp_path / "collection"
+    path = book(folder / "old.txt")
+    shelf.scan([folder])
+    old = shelf.find(path)
+    shelf.set_shelf(old.id, "Temporary")
+    path.write_text("Revised title")
+    with Library(shelf.home) as other:
+
+        def remove_while_importing(source):
+            other.remove(old.id)
+            return Metadata(source.read_text())
+
+        with monkeypatch.context() as patch:
+            patch.setattr(library, "_metadata", remove_while_importing)
+            assert shelf.scan() == Scan()
+        assert not shelf.items() and not shelf.shelves() and path.is_file()
+        assert other.scan() == Scan()
+        fresh = other.add(path)
+        shelf.save(old.id, Position(8), 0.8, 60)
+        assert old.id != fresh.id and other.get(fresh.id) == fresh
 
 
 @pytest.mark.parametrize("close", [False, True])

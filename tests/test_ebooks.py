@@ -424,3 +424,133 @@ def test_xml_never_substitutes_external_entities(tmp_path):
     )
     book = ebooks.open_book(path)
     assert "Unrelated" not in book.sections[0].blocks[0].text
+
+
+def test_svg_cover_and_inline_drawings(tmp_path):
+    art = tmp_path / "pictures"
+    art.mkdir()
+    (art / "page.png").write_bytes(_picture())
+    (art / "wrapper.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        '<image xlink:href="page.png"/></svg>',
+        encoding="utf-8",
+    )
+    path = tmp_path / "page.html"
+    path.write_text(
+        '<svg><title>Cover</title><desc>Red sky</desc><image xlink:href="pictures/page.png"/></svg>'
+        '<figure><img src="pictures/wrapper.svg" alt="A sunset over the bay."/>'
+        "<figcaption>Fig. 1.</figcaption></figure>"
+        '<img src="unneeded.png" alt="decorative"/>'
+        '<figure><img src="pictures/page.png" alt="Illustration 2"/>'
+        "<figcaption><p>Fig. 2. A second view.</p></figcaption></figure>"
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10" aria-label="A red flag">'
+        '<rect width="20" height="10" fill="#f00"/></svg>',
+        encoding="utf-8",
+    )
+    book = ebooks.open_book(path)
+    pictures = book.sections[0].blocks
+    assert [block.text for block in pictures] == [
+        "Cover Red sky",
+        "Fig. 1. A sunset over the bay.",
+        "Fig. 2. A second view.",
+        "A red flag",
+    ]
+    assert all(block.kind == "image" for block in pictures)
+    assert [book.image(block.image).size for block in pictures[:3]] == [(9, 7)] * 3
+    drawing = book.image(pictures[-1].image)
+    assert drawing.width == drawing.height * 2
+    assert drawing.getpixel((5, 5)) == (255, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "tag",
+    [
+        '<image href="https://example.org/remote.png"/>',
+        '<image href="self.svg"/>',
+        "<script>void(0)</script>",
+        '<path fill="url(https://example.org/paint)"/>',
+    ],
+)
+def test_svg_is_inert_and_does_not_chase_links(tmp_path, tag):
+    (tmp_path / "self.svg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg">{tag}</svg>', encoding="utf-8"
+    )
+    path = tmp_path / "page.xhtml"
+    path.write_text('<img src="self.svg" alt="Unavailable"/>', encoding="utf-8")
+    book = ebooks.open_book(path)
+    with pytest.raises(BookError):
+        book.image(book.sections[0].blocks[0].image)
+
+
+def test_technical_equations_reflow_as_searchable_text():
+    book = ebooks.html_book(
+        r"""
+    <p>The rate <img alt="StartFraction..." src="figure.svg"
+      data-tex="\({\frac{d y}{d x}}\)"/> is
+      <math><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo>
+      <mfrac><mi>y</mi><mn>2</mn></mfrac></math>.</p>
+    <span><img data-tex="\[\begin{aligned} x &amp;= \sqrt{2} \\ y &amp;= \theta_{1} \end{aligned}\]"/></span>
+    <p>See <math><semantics><mrow><mi>x</mi></mrow>
+      <annotation encoding="application/x-tex">x^{3}</annotation></semantics></math>.</p>
+    <p><img data-tex="\(\unknown{x}\)" src="formula.svg"/></p>
+    """,
+        "Textbook",
+    )
+    blocks = book.sections[0].blocks
+    assert [block.text for block in blocks] == [
+        "The rate dy/dx is x²+y/2.",
+        "x = √2\ny = θ₁",
+        "See x³.",
+        r"\unknown{x}",
+    ]
+    assert all(not block.image for block in blocks)
+
+
+def test_poetry_table_cells_and_printed_page_anchors():
+    from wcwidth import wcswidth
+
+    book = ebooks.html_book(
+        """
+    <div class="poem">
+      <div class="stanza"><span class="i0">First<br/></span><span class="i2">Second<br/></span></div>
+      <div class="stanza"><div class="verse">Third</div><div class="verse">Fourth</div></div>
+    </div>
+    <p>para<span class="x-ebookmaker-pageno"><a id="page7">[7]</a></span>graph</p>
+    <table><tr><th>名</th><th>Price</th></tr>
+      <tr><td><p>Boat</p></td><td><a href="#page7">Row</a></td></tr>
+    </table>""",
+        "Verse",
+    )
+    one, two, para, header, row = book.sections[0].blocks
+    assert one.kind == two.kind == "verse"
+    assert one.text == "First\n\xa0\xa0Second\n"
+    assert two.text == "Third\nFourth"
+    assert para.text == "paragraph"
+    assert book.targets["#page7"] == Position(0, 2, 4)
+    assert wcswidth(header.text.partition("│")[0]) == wcswidth(row.text.partition("│")[0])
+    link = row.spans[0]
+    assert link.href == "#page7" and row.text[link.start : link.end] == "Row"
+
+
+def test_gutenberg_backlinks_printed_notes_and_formatted_link_labels():
+    book = ebooks.html_book(
+        """
+    <p>Go <a href="#chapter">to <em>chapter</em> two</a>
+    <a class="fnanchor" id="FNanchor_1" href="#Footnote_1">[1]</a></p>
+    <div class="footnote"><p><sup><a class="label" id="Footnote_1" href="#FNanchor_1">[1]</a></sup>
+    First paragraph.</p><p>More detail.</p></div>
+    <p id="chapter">An old print note* in a paragraph.</p>
+    <p class="footnote">* Translation.</p>
+    <p>Two* stars*.</p><p class="footnote">* Unclear.</p>
+    """,
+        "Notes",
+    )
+    blocks = book.sections[0].blocks
+    labels = [blocks[0].text[s.start : s.end] for s in blocks[0].spans if s.href]
+    assert labels == ["to chapter two", "[1]"]
+    assert book.notes["#Footnote_1"] == "[1] First paragraph.\nMore detail."
+    assert "#FNanchor_1" in book.targets and "#FNanchor_1" not in book.notes
+    ref = blocks[3].spans[0]
+    assert blocks[3].text[ref.start : ref.end] == "*"
+    assert book.notes[ref.href] == "* Translation."
+    assert not blocks[5].spans

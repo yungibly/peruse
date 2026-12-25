@@ -208,6 +208,20 @@ def _missing(path: Path) -> bool:
         return False
 
 
+def _vacated(row: sqlite3.Row, digest: bytes, stop: threading.Event | None) -> bool:
+    """Does this old name no longer refer to our exact content?"""
+    path = Path(row["path"])
+    try:
+        current = path.stat()
+        if not stat.S_ISREG(current.st_mode) or current.st_size != row["size"]:
+            return True
+        return current.st_mtime_ns != row["mtime"] and _digest(path, stop) != digest
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
 def _item(row: sqlite3.Row) -> Item:
     return Item(
         row["id"],
@@ -297,8 +311,13 @@ class Library:
         """Most recently opened book that still exists, even before a rescan."""
         rows = self._rows("SELECT id, path FROM books WHERE opened>0 ORDER BY opened DESC")
         for row in rows:
-            if not _missing(Path(row["path"])):
-                return self.get(row["id"])
+            try:
+                if not Path(row["path"]).is_file():
+                    continue
+            except OSError:
+                continue
+            if item := self.get(row["id"]):
+                return replace(item, missing=False) if item.missing else item
         return None
 
     def shelves(self, book_id: int | None = None) -> list[str]:
@@ -487,9 +506,9 @@ class Library:
         with self._lock, self._db:
             _checkpoint(stop)
             query = "DELETE FROM books" if prune else "UPDATE books SET missing=1"
-            self._db.executemany(query + " WHERE id=? AND path=?", gone)
+            changed = self._db.executemany(query + " WHERE id=? AND path=?", gone)
             self._db.executemany("UPDATE books SET missing=0 WHERE id=? AND path=?", back)
-        return count
+        return changed.rowcount if prune and gone else count
 
     def prune(self) -> int:
         """Forget missing books and their annotations. Recheck the disk first."""
@@ -511,6 +530,7 @@ class Library:
         *,
         explicit: bool,
         stop: threading.Event | None = None,
+        defer_updates: bool = False,
     ) -> str:
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or not _supported(path):
@@ -523,14 +543,18 @@ class Library:
             if rows[0]["missing"]:
                 self._write("UPDATE books SET missing=0 WHERE path=?", key)
             return ""
+        if rows and defer_updates:
+            return "defer"
 
         # Only new or modified files need a content hash. A matching copy is a
-        # separate item unless the original has actually disappeared.
+        # separate item unless the original disappeared or was replaced.
         digest = rows[0]["digest"] if unchanged else _digest(path, stop)
         moved = None
         if not rows:
-            for row in self._rows("SELECT id, path FROM books WHERE digest=?", (digest,)):
-                if _missing(Path(row["path"])):
+            for row in self._rows(
+                "SELECT id, path, size, mtime FROM books WHERE digest=?", (digest,)
+            ):
+                if _vacated(row, digest, stop):
                     moved = row
                     break
 
@@ -548,6 +572,10 @@ class Library:
 
         with self._lock, self._db:
             _checkpoint(stop)
+            # Reserve the writer before checking exclusions. A different process
+            # can forget this book while we parse it, but never between this
+            # check and the upsert that would otherwise bring it back.
+            self._db.execute("BEGIN IMMEDIATE")
             if explicit:
                 self._db.execute("DELETE FROM ignored WHERE path=?", key)
             elif self._db.execute("SELECT 1 FROM ignored WHERE path=?", key).fetchone():
@@ -617,17 +645,19 @@ class Library:
         rescan = not sources
         if rescan:
             sources = self.roots()
+        standalone = self._rows("SELECT path FROM books") if rescan else ()
         ignored = {Path(row["path"]) for row in self._rows("SELECT path FROM ignored")}
         seen: set[Path] = set()
+        updates: list[tuple[Path, bool]] = []
 
-        def visit(path: Path, *, explicit: bool = False) -> None:
+        def visit(path: Path, *, explicit: bool = False, update: bool = False) -> None:
             _checkpoint(stop)
             try:
                 path = _canonical(path)
-                if path in seen or (not explicit and path in ignored):
+                if (not update and path in seen) or (not explicit and path in ignored):
                     return
                 seen.add(path)
-                change = self._index(path, explicit=explicit, stop=stop)
+                change = self._index(path, explicit=explicit, stop=stop, defer_updates=not update)
             except (BookError, OSError, ValueError, RuntimeError) as exc:
                 result.errors.append(f"{path}: {exc}")
                 return
@@ -637,6 +667,8 @@ class Library:
                 result.updated += 1
             elif change == "moved":
                 result.moved += 1
+            elif change == "defer":
+                updates.append((path, explicit))
 
         for source in sources:
             _checkpoint(stop)
@@ -654,12 +686,15 @@ class Library:
             except (OSError, RuntimeError) as exc:
                 result.errors.append(f"{source}: {exc}")
 
-        if rescan:
-            for row in self._rows("SELECT path FROM books"):
-                _checkpoint(stop)
-                path = Path(row["path"])
-                if path not in seen and not _missing(path):
-                    visit(path)
+        for row in standalone:
+            _checkpoint(stop)
+            path = Path(row["path"])
+            if path not in seen and not _missing(path):
+                visit(path)
+        # Check new names first. If a file moved and another book took its old
+        # path, the original digest must still be available to identify the move.
+        for path, explicit in updates:
+            visit(path, explicit=explicit, update=True)
         result.missing = self._check_files(stop=stop)
 
     def annotate(
