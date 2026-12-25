@@ -4,17 +4,20 @@ A quiet terminal reader for books, documents and comics. Press **Space** to turn
 
 ![The first page of The Night Ferry in Peruse](docs/reading.png)
 
-## Try a page
+## Start reading
 
-With [uv](https://docs.astral.sh/uv/), open the included short story in one command.
+On macOS or Linux with [Homebrew](https://brew.sh), install Peruse and open the included short story.
 
 ```sh
-uvx --from git+https://github.com/yungibly/peruse peruse --demo
+brew install yungibly/tap/peruse
+peruse --demo
 ```
 
 Press **Enter** on the first page to read the footnote. **Esc** brings the whole page back. If you forget a shortcut, press **?** and type what you want to do.
 
-To keep Peruse, install it with `uv tool install git+https://github.com/yungibly/peruse` or `pipx install git+https://github.com/yungibly/peruse`. It runs in a VT-compatible terminal on Linux, macOS or Windows with Python 3.11 or later.
+[Download a standalone build](https://github.com/yungibly/peruse/releases/latest) for Windows, macOS or Linux. Extract the whole archive, keep its files together and run `peruse` or `.\peruse.exe` in your terminal. The runtime is included.
+
+With [uv](https://docs.astral.sh/uv/), try it directly using `uvx --from git+https://github.com/yungibly/peruse peruse --demo`. To install from source, use `uv tool install git+https://github.com/yungibly/peruse` or `pipx install git+https://github.com/yungibly/peruse`. Source installs need Python 3.11 or later.
 
 ```sh
 peruse "A Room of One’s Own.epub"
@@ -27,14 +30,16 @@ peruse
 
 ## Settle in
 
-Peruse starts with your terminal colors, one centered column and a single line for chapter and progress. **s** hides that line. Press **,** to try a different width, spacing or theme and see the change on the page. No configuration file is needed.
+Peruse uses your terminal colors and centers one column of text. The chapter and progress appear quietly at the foot of the page when there’s something to show. **s** hides that line. Press **,** to try a different width, spacing or theme and see the change on the page. No configuration file is needed.
 
 | To… | Press |
 | --- | --- |
 | Turn forward or back | **Space** or **←** |
 | Move one line | **↓** or **↑** |
+| Focus on one paragraph or stanza at a time | **V** then **↓** or **↑** |
 | Look through the contents or jump to a page, chapter or percentage | **t** or **g** |
-| Find a passage and step through matches | **/** then **n** or **N** |
+| Preview matches on the page or see them in a list | **/** then **↓ ↑** or **Tab** |
+| Keep reading at a match and step between hits | **Enter** then **n** or **N** |
 | Follow a link or read a footnote | **Enter** |
 | Backtrack after a jump | **u** |
 | See a picture or the original PDF page | **p** |
@@ -49,7 +54,7 @@ New EPUBs open at the start of the text when the book identifies it. **Home** ta
 
 ![The Peruse library with titles, authors, favorites and progress](docs/library.png)
 
-Open a file to add it in place. Open a folder to track it and its subfolders. On your next visit to the library, Peruse checks for changes. A few words from a title, author, series or path open a unique match or show a short list.
+Open a file to add it in place. Open a folder to track it and its subfolders. On your next visit to the library, Peruse checks for changes. When there’s space below the books, you can see the passage where you stopped. A few words from a title, author, series or path open a unique match or show a short list.
 
 Press **f** to browse by author, series, format, folder or reading status. Use **e** or right-click to see what you can do with a book. To organize several at once, press **x** on each and **S** to put them on a shelf. When you finish a volume, Peruse can offer the next one in the series.
 
@@ -72,3 +77,5 @@ PDF text reflows. Scans open in page view, where **w** fits the width. Kitty-com
 [Reading guide](docs/guide.md) · [Development and tests](docs/development.md) · [CI](https://github.com/yungibly/peruse/actions/workflows/ci.yml)
 
 Screens captured with [tuipeek](https://github.com/yungibly/tuipeek).
+
+Peruse is distributed under the [GNU Affero General Public License, version 3](LICENSE). [Build instructions and corresponding source](docs/development.md#standalone-builds) are available for the compiled releases.

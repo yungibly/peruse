@@ -38,6 +38,15 @@ class Link:
     source: Position | None = field(default=None, compare=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _Place:
+    pos: Position
+    picture: Picture | None
+    explicit_page: bool
+    focus: Position | None
+    focus_origin: Position | None
+
+
 @dataclass
 class Preferences:
     width: int = 68
@@ -80,12 +89,13 @@ class Reading:
             self.pos = self.layout.clamp(book.start)
         self.height = 1
         self.columns = 1
+        self.opening_margin = 0
         self.thumbnail_height = 0
         self.after: Position | None = self.pos
         self.visited: list[tuple[Position, Position]] = []
         self._stops: dict[Position, tuple[Position, ...]] = {}
-        self.back: list[Position] = []
-        self.forward: list[Position] = []
+        self.back: list[_Place] = []
+        self.forward: list[_Place] = []
         self.picture: Picture | None = None
         self.explicit_page = False
         self.viewer = Viewer(book)
@@ -97,6 +107,8 @@ class Reading:
         self.result = -1
         self.match: tuple[Position, int] | None = None
         self.match_end: Position | None = None
+        self.focus: Position | None = None
+        self._focus_origin: Position | None = None
         self.select: int | None = None
         self.anchor: int | None = None
         self.word: int | None = None
@@ -144,6 +156,25 @@ class Reading:
     def chapter_at(self, pos: Position) -> int:
         return max(0, bisect_right(self.entries, pos) - 1)
 
+    def chapter_title(self, index):
+        """Tidy navigational labels without rewriting the book itself."""
+        entry = self.toc[index]
+        title = entry.title.strip()
+        if match := regex.fullmatch(r"chapter\s*([ivxlcdm]+|\d+)\.?", title, regex.I):
+            return "Chapter " + match[1].upper()
+        if (
+            self.book.start
+            and entry.pos < self.book.start
+            and regex.sub(r"\W", "", title.casefold())
+            == regex.sub(r"\W", "", self.book.meta.title.casefold())
+        ):
+            return "Front matter"
+        if title.upper().startswith("THE FULL PROJECT GUTENBERG") and "LICENSE" in title.upper():
+            return "Project Gutenberg license"
+        if title.isupper() and title.casefold().rstrip(".") == self.book.meta.title.casefold():
+            return self.book.meta.title
+        return title
+
     @property
     def chapter(self) -> str:
         if self.pos < self.entries[0] or (
@@ -152,13 +183,13 @@ class Reading:
             return self.book.meta.title
         index = self.chapter_at(self.pos)
         current = self.toc[index]
-        title = current.title or self.book.meta.title
+        title = self.chapter_title(index) or self.book.meta.title
         if self.book.page and regex.fullmatch(r"Page \d+", title):
             return self.book.sections[self.pos.section].title
         if current.depth and regex.fullmatch(r"chapter\s+\w+[.:]?", title, regex.I):
             for i in range(index - 1, -1, -1):
                 if self.toc[i].depth < current.depth:
-                    return f"{self.toc[i].title} · {title}"
+                    return f"{self.chapter_title(i)} · {title}"
         return title
 
     def _auto_page(self):
@@ -167,14 +198,27 @@ class Reading:
             if blocks and all(b.kind == "image" for b in blocks):
                 self.picture = Picture(self.pos.section)
 
+    @property
+    def resume_pos(self) -> Position:
+        """Save the passage being read, even when the page has stayed still."""
+        return self.focus if self.focus is not None and not self.picture else self.pos
+
+    def _place(self) -> _Place:
+        return _Place(self.pos, self.picture, self.explicit_page, self.focus, self._focus_origin)
+
     def move_to(self, pos: Position, jump=False, *, text=False):
         pos = self.layout.clamp(pos)
-        if jump and pos != self.pos:
-            self.back = (self.back + [self.pos])[-100:]
+        # A search at the same position still begins a new excursion.
+        # Later matches reuse this origin and may switch out of page view.
+        if jump and (pos != self.pos or pos != self.resume_pos or text):
+            self.back = (self.back + [self._place()])[-100:]
             self.forward.clear()
-        if jump:
+        if jump or text:
             self._clear_pages()
         self.pos = pos
+        self._focus_origin = None
+        if self.focus is not None:
+            self.focus = pos
         self.select = self.anchor = self.match = None
         fit_width = self.picture and not self.picture.key and self.picture.fits_width
         if self.explicit_page and not text:
@@ -191,9 +235,12 @@ class Reading:
         src, dst = (self.back, self.forward) if undo else (self.forward, self.back)
         if not src:
             return False
-        dst.append(self.pos)
+        dst.append(self._place())
+        place = src.pop()
         self._clear_pages()
-        self.move_to(src.pop())
+        self.move_to(place.pos)
+        self.picture, self.explicit_page = place.picture, place.explicit_page
+        self.focus, self._focus_origin = place.focus, place.focus_origin
         return True
 
     def _clear_pages(self):
@@ -219,7 +266,9 @@ class Reading:
             # turn returns to the same line even across a stanza or heading.
             pos, stops = self.pos, []
             for _ in range(self.columns):
-                prev = self.layout.backfill(pos, self.height, self.thumbnail_height)
+                prev = self.layout.backfill(
+                    pos, self.height, self.thumbnail_height, opening_margin=self.opening_margin
+                )
                 if prev == pos or stops and self.layout.scan(prev):
                     break
                 stops.append(pos)
@@ -237,6 +286,45 @@ class Reading:
     def line(self, count: int):
         self._clear_pages()
         self.move_to(self.layout.move(self.pos, count))
+
+    def toggle_focus(self):
+        previous = self.resume_pos
+        if self.focus is not None:
+            self.focus = None
+            self._focus_origin = None
+        elif self.rows and not self.picture:
+            self.automatic = False
+            self.focus = self.pos
+            self._focused_passage()
+        if self.resume_pos != previous:
+            self.dirty = True
+
+    def _focused_passage(self) -> tuple[Position, Position] | None:
+        if self.focus is None or not self.rows or self.select is not None:
+            return None
+        anchor = self.match[0] if self.match else self.focus
+        passages = self.layout.passages(self.rows)
+        passage = next((p for p in passages if p[1] > anchor), passages[-1])
+        self.focus = passage[0]
+        return passage
+
+    def step_focus(self, direction: int) -> bool:
+        """Stay on the current page until the next passage needs a turn."""
+        if self.focus is None:
+            return False
+        self.match = None
+        starts = [start for start, _ in self.layout.passages(self.rows)]
+        index = bisect_right(starts, self.focus) - 1 + direction
+        if 0 <= index < len(starts):
+            self.focus = starts[index]
+            self.dirty = True
+            return True
+        previous = self.pos
+        if not self.turn(direction):
+            return False
+        if direction < 0:
+            self.focus = self.layout.move(previous, -1)
+        return True
 
     def end(self):
         license_page = self.book.backmatter is not None and self.pos >= self.book.backmatter
@@ -261,8 +349,8 @@ class Reading:
         self.move_to(end, True)
 
     def match_line(self) -> int:
-        if self.match:
-            hit = self.match[0]
+        hit = self.match[0] if self.match else self.focus
+        if hit is not None:
             for i, row in enumerate(self.rows):
                 if row.pos <= hit < Position(row.pos.section, row.pos.block, row.end):
                     return i
@@ -473,9 +561,17 @@ class Reading:
                 self.first_word = word_at(anchor)
         return True
 
-    def draw(self, out: Screen, *, restore=None):
+    def draw(self, out: Screen, *, restore=None, preview_footer=False):
         xs, width, top, height = geometry(out.w, out.h, self.prefs.width, self.prefs.spread)
-        resized = (self.layout.width, self.height, self.columns) != (width, height, len(xs))
+        # Use a small part of either margin for unbroken lines of verse.
+        # Never encroach on an adjacent column or on the outermost cells.
+        gutter = min(width // 12, max(0, xs[0] - 1)) if len(xs) == 1 else 0
+        rewrap = (self.layout.width, self.layout.compact, self.layout.verse_margin) != (
+            width,
+            self.prefs.compact,
+            2 * gutter,
+        )
+        resized = rewrap or (self.height, self.columns) != (height, len(xs))
         if restore is None and resized and self.select is not None and self.rows:
             restore = self._source_selection()
         self.links, self.rows, self.text_points = [], [], []
@@ -504,11 +600,15 @@ class Reading:
                 elif width >= 1:
                     hints(out, out.w - 2, 1, [("?", "")])
             return
-        if (width, self.prefs.compact) != (self.layout.width, self.layout.compact):
-            self.layout = Layout(self.book, width, self.prefs.compact)
+        if rewrap:
+            self.layout = Layout(self.book, width, self.prefs.compact, verse_margin=2 * gutter)
+        if resized:
             self._clear_pages()
-        if (self.height, self.columns) != (height, len(xs)):
-            self._clear_pages()
+            if self._focus_origin is not None and self.select is None:
+                # A narrow window may have moved the focused paragraph to
+                # the top. Restore its context when there is room again.
+                self.pos, self._focus_origin = self._focus_origin, None
+                self.dirty = True
         self.height, self.columns = height, len(xs)
         self.after = self.pos
         thumbnails = self.prefs.illustrations == "On" or (
@@ -520,6 +620,11 @@ class Reading:
             self.thumbnail_height = preview
         visible = []
         stops = self._stops.get(self.pos, ())
+        # At the opening we can use the space above the normally empty
+        # status line. A whole extra stanza may fit with just one more row.
+        self.opening_margin = top if self.book.start and len(xs) == 1 else 0
+        if self.pos == self.book.start:
+            height += self.opening_margin
         for column, x in enumerate(xs):
             if self.after is None or stops and column >= len(stops):
                 break
@@ -529,9 +634,20 @@ class Reading:
                 self.after, height, self.thumbnail_height, stop=stops[column] if stops else None
             )
             self.after = leaf.after
+            # Keep the same left edge for every stanza in this column.
+            verse = max(
+                (
+                    cells(row.text) + cells(row.prefix)
+                    for row in leaf.rows
+                    if row and self.layout.block(row.pos).kind == "verse"
+                ),
+                default=0,
+            )
+            shift = (verse - width + 3) // 2 if verse > width else 0
             for i, row in enumerate(leaf.rows):
                 if row is not None and row.text:
-                    visible.append((row, top + i, x))
+                    extra = shift if shift and self.layout.block(row.pos).kind == "verse" else 0
+                    visible.append((row, top + i, x - extra, width + 2 * extra))
                     self.rows.append(row)
         if self.match:
             hit, _ = self.match
@@ -543,14 +659,26 @@ class Reading:
                 # No rows have been drawn yet. Retry once at its source offset.
                 self.pos = hit
                 self.dirty = True
-                self.draw(out)
+                self.draw(out, preview_footer=preview_footer)
                 return
+        elif (
+            self.focus
+            and self.pos != self.focus
+            and self.select is None
+            and self.after
+            and self.focus >= self.after
+        ):
+            # A resize or a jump back can place the focus below the fold.
+            self._focus_origin, self.pos = self.pos, self.focus
+            self.dirty = True
+            self.draw(out, preview_footer=preview_footer)
+            return
         cleared = False
         if restore and not self._restore_selection(restore):
             if self.pos != restore[0]:
                 self.pos = restore[0]
                 self.dirty = True
-                self.draw(out, restore=restore)
+                self.draw(out, restore=restore, preview_footer=preview_footer)
                 return
             # The selection itself no longer fits. Don't silently annotate
             # unrelated lines just because the terminal was made smaller.
@@ -562,7 +690,8 @@ class Reading:
                 self.anchor = min(self.anchor, max(0, len(visible) - 1))
         if self.select is not None and visible:
             (first, begin), (last, end) = self.selection()
-        for i, (row, y, x) in enumerate(visible):
+        focus = self._focused_passage()
+        for i, (row, y, x, measure) in enumerate(visible):
             selected = None
             if self.select is not None and first <= i <= last:
                 selected = (
@@ -572,8 +701,8 @@ class Reading:
             block = self.layout.block(row.pos)
             indent = 0
             if block.kind in {"h1", "h2", "rule", "caption"}:
-                indent = max(0, (width - cells(row.text) - cells(row.prefix)) // 2)
-            self._row(out, row, block, y, x + indent, width - indent, selected)
+                indent = max(0, (measure - cells(row.text) - cells(row.prefix)) // 2)
+            self._row(out, row, block, y, x + indent, measure - indent, selected, focus)
         if self.select is not None:
             compact = out.w < 52
             actions = [
@@ -589,18 +718,48 @@ class Reading:
         elif cleared:
             out.centered(out.h - 1, "Selection no longer fits", "muted")
         elif self.prefs.footer:
-            self._footer(out, xs[0], xs[-1] + width)
+            self._footer(out, xs[0], xs[-1] + width, preview_footer)
 
-    def _footer(self, out, left, right):
-        percent = min(99, round(self.progress.fraction(self.pos) * 100))
-        status = "End" if self.after is None else f"{percent}%"
+    def _heading_shown(self, title: str) -> bool:
+        def label(text):
+            return " ".join(text.split()).casefold().rstrip(".:")
+
+        # Headings can wrap, and some contain a caption above the title.
+        key = label(title)
+        for row in self.rows:
+            block = self.layout.block(row.pos)
+            if block.kind.startswith("h") and (key == label(row.text) or key == label(block.text)):
+                return True
+        return False
+
+    def _footer(self, out, left, right, preview=False):
+        chapter = self.chapter
+        if self._heading_shown(chapter):
+            chapter = ""
+        fraction = self.progress.fraction(self.pos)
+        status = "<1%" if 0 < fraction < 0.01 else f"{min(99, round(fraction * 100))}%"
+        if self.after is None:
+            status = "End"
         if self.book.start and self.pos < self.book.start:
             status = "Front matter"
         if self.book.backmatter and self.pos >= self.book.backmatter:
-            status = "License"
+            section = self.book.sections[self.pos.section].title
+            status = section if section == "Illustration captions" else "License"
+            if self._heading_shown(status):
+                status = ""
         if self.book.page:
             status = f"{self.pos.section + 1} / {len(self.book.sections)}"
-        if self.prefs.minutes and right - left >= 46 and status not in {"Front matter", "License"}:
+        if (
+            self.prefs.minutes
+            and right - left >= 46
+            and status
+            not in {
+                "Front matter",
+                "License",
+                "Illustration captions",
+                "",
+            }
+        ):
             if self.prefs.chapter_time and not self.book.page:
                 status = self.chapter_estimate().replace(" left", " in chapter") + "   " + status
             else:
@@ -609,10 +768,10 @@ class Reading:
             status = "▶   " + status
         if self.item.status == "finished":
             status = "✓   " + status
+        if status == "0%" and not preview and (not chapter or self.pos == self.book.start):
+            status = ""
         start = max(left, right - cells(status))
-        out.put(
-            out.h - 1, left, self.chapter, "muted", start - left - 2, ("key", "t"), shorten=True
-        )
+        out.put(out.h - 1, left, chapter, "muted", start - left - 2, ("key", "t"), shorten=True)
         out.put(out.h - 1, start, status, "muted", right - start, ("key", "g"))
 
     def _row(
@@ -624,6 +783,7 @@ class Reading:
         x: int,
         width: int,
         selected: tuple[int, int] | None,
+        focus: tuple[Position, Position] | None,
     ):
         pos = row.pos
         base = {"quote": "italic", "pre": "accent", "rule": "muted", "image": "accent"}.get(
@@ -637,6 +797,17 @@ class Reading:
             base = "muted italic"
         marks = self.marked.get((pos.section, pos.block), ())
         ranges = [(*selected, "selected", None)] if selected else []
+        if focus:
+            begin, end = focus
+            if (pos.section, pos.block) != (begin.section, begin.block):
+                base = "muted"
+            else:
+                if base == "muted italic":
+                    base = "italic"
+                if pos.offset < begin.offset:
+                    ranges.append((pos.offset, begin.offset, "muted", None))
+                if end.offset < row.end:
+                    ranges.append((end.offset, row.end, "muted", None))
         for mark, start, length, first in marks:
             if first and pos.offset <= start < max(row.end, pos.offset + 1) and x >= 2:
                 out.put(

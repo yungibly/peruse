@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from lxml import etree
 
@@ -150,6 +151,30 @@ def _note_text(blocks: list[Block]) -> str:
     return _BACKLINK.sub("", value).strip()
 
 
+@dataclass(frozen=True, slots=True)
+class OmittedPlate:
+    """A Gutenberg conversion left a caption beside an empty image anchor."""
+
+    pos: Position
+    count: int  # Zero for a caption embedded in a chapter heading.
+    anchors: tuple[str, ...]
+
+
+def _empty_plate(caption: etree._Element) -> str:
+    parent = caption.getparent()
+    if parent is None or (
+        parent.tag not in _HEADINGS and parent.tag != "figure" and parent.get("role") != "figure"
+    ):
+        return ""
+    if next(parent.iter("img", "image", "svg"), None) is not None:
+        return ""
+    for child in parent.iterchildren("span"):
+        key = child.get("id", "")
+        if key.startswith("img_") and not len(child) and not (child.text or "").strip():
+            return key
+    return ""
+
+
 class _Blocks:
     """Walk one DOM, buffering inline runs until each block is complete."""
 
@@ -161,6 +186,7 @@ class _Blocks:
         self.notes: dict[str, str] = {}
         self.references: set[str] = set()
         self.headings: list[Entry] = []
+        self.plates: list[OmittedPlate] = []
         self.start: Position | None = None
         self._slugs: dict[str, int] = {}
         self._parts: list[str] = []
@@ -339,7 +365,12 @@ class _Blocks:
                 self._kind = "quote"
             elif tag == "table":
                 self._padding.update(table_cells(node))
-            elif tag == "tr":
+                # Some illustrated editions typeset the plate legend in a
+                # separate, explicitly labeled one-cell table under the art.
+                summary = node.get("data-summary") or node.get("summary", "")
+                if summary.strip().casefold() == "caption":
+                    self._kind = "caption"
+            elif tag == "tr" and self._kind != "caption":
                 self._kind = "list"
             elif tag == "li":
                 self._kind = "list"
@@ -412,6 +443,11 @@ class _Blocks:
             if tag == "li":
                 self._marker = ""
             self._kind = previous_kind
+        if caption and (marker := _empty_plate(node)):
+            count = len(self.blocks) - start
+            if count or self._kind in _HEADINGS:
+                keys = tuple(f"{self.source}#{clean(k)}" for k in (marker, anchor) if k)
+                self.plates.append(OmittedPlate(Position(self.index, start), count, keys))
 
     def render(self, root: etree._Element) -> None:
         prepare(root)
@@ -434,6 +470,7 @@ class Flow:
     def __init__(self, meta: Metadata):
         self.sections: list[Section] = []
         self.book = Book(meta, self.sections, image=image_loader())
+        self.plates: list[OmittedPlate] = []
         self._references: set[str] = set()
 
     def add(self, root: etree._Element, source: str = "", title: str = "") -> None:
@@ -449,6 +486,7 @@ class Flow:
         self.book.start = self.book.start or result.start
         self.book.targets.update(result.targets)
         self.book.notes.update(result.notes)
+        self.plates.extend(result.plates)
         self._references.update(result.references)
         self.book.toc.extend(result.headings or [Entry(label, Position(index))])
 

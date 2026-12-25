@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from lxml import etree
 
-from ..model import Book, BookError, Entry, Metadata, Position
+from ..model import Block, Book, BookError, Entry, Metadata, Position, Section, Span
 from .ebook_io import (
     MAX_IMAGE,
     MAX_TEXT,
@@ -223,6 +223,89 @@ def _group_parts(entries: list[Entry]) -> list[Entry]:
     return grouped
 
 
+def _index_illustrations(book: Book) -> None:
+    """Make a closing sequence of plates reachable independently of the text."""
+    end = book.backmatter
+    if not end:
+        return
+    section = end.section if end.block else end.section - 1
+    if section < 0:
+        return
+    blocks = book.sections[section].blocks
+    start = end.block or len(blocks)
+    plates = []
+    while start and blocks[start - 1].kind in {"image", "caption", "rule"}:
+        start -= 1
+        if blocks[start].image:
+            plates.append(Position(section, start))
+    # A pair of diagrams or an already indexed gallery needs no new entry.
+    nearby = Position(section, max(0, start - 1))
+    if len(plates) < 3 or any(nearby <= e.pos < end for e in book.toc):
+        return
+    book.toc.append(Entry("Illustrations", plates[-1]))
+    book.toc.sort(key=lambda e: e.pos)
+
+
+def _collect_captions(flow: Flow) -> None:
+    """Keep omitted plates discoverable without reading their credits as dialogue."""
+    book = flow.book
+    if not book.backmatter or not flow.plates:
+        return
+    title = "Illustration captions"
+    index = len(flow.sections)
+    appendix = [
+        Block(title, "h2"),
+        Block("These pictures are missing. Follow a caption to the text."),
+    ]
+    for plate in flow.plates:
+        pos = plate.pos
+        if pos >= book.backmatter or (book.start and pos < book.start):
+            continue
+        blocks = flow.sections[pos.section].blocks
+        if pos.block >= len(blocks):
+            continue
+        source = blocks[pos.block]
+        if plate.count:
+            originals = blocks[pos.block : pos.block + plate.count]
+            if any(
+                b.kind not in {"caption", "quote"} or any(s.href for s in b.spans)
+                for b in originals
+            ):
+                continue
+            label = "\n".join(b.text.strip() for b in originals)
+            # Positions, bookmarks and highlights are keyed by source block.
+            # Never renumber the paragraphs following an omitted picture.
+            blocks[pos.block : pos.block + plate.count] = [
+                Block("", "placeholder") for _ in originals
+            ]
+        else:
+            if (
+                not source.kind.startswith("h")
+                or len(source.spans) != 1
+                or source.spans[0].style != "caption"
+            ):
+                continue
+            span = source.spans[0]
+            label = source.text[span.start : span.end].strip()
+            heading = heading_title(source)
+            if heading == compact(source.text):
+                continue
+            blocks[pos.block] = Block(heading, source.kind)
+        for key in plate.anchors:
+            book.targets[key] = Position(index, len(appendix))
+        link = f"#peruse-plate-{pos.section}-{pos.block}"
+        book.targets[link] = pos
+        appendix.append(Block(label, spans=[Span(0, len(label.partition("\n")[0]), "link", link)]))
+    if len(appendix) > 2:
+        flow.sections.append(Section(title, appendix))
+        book.toc.append(Entry(title, Position(index)))
+        # A print page can start inside a caption. Leave its page marker in
+        # the text, with a valid offset in the now empty source block.
+        for key, pos in book.targets.items():
+            if pos.offset and pos.offset > len(flow.sections[pos.section].blocks[pos.block].text):
+                book.targets[key] = Position(pos.section, pos.block)
+
+
 def _load(archive: ZipFile, fallback: str) -> Book:
     opf, package = _package(archive)
     manifest = {}
@@ -298,6 +381,8 @@ def _load(archive: ZipFile, fallback: str) -> Book:
             entries.append(Entry(label, pos, link.depth))
     if entries:
         book.toc = _group_parts(entries)
+    _index_illustrations(book)
+    _collect_captions(flow)
     book.image = image_loader(lambda key: member(archive, key, MAX_IMAGE))
     book.close = archive.close
     return book

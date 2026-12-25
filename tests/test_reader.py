@@ -270,3 +270,137 @@ async def test_first_run_from_empty_library(app, tmp_path):
     await settle(app)
     assert app.reader.book.meta.title == "The Night Ferry"
     assert "Library" in keys(app, "tab")
+
+
+async def test_search_is_reversible_and_all_matches_share_one_return(app):
+    app.start(DEMO)
+    await settle(app)
+    r = app.reader
+    before = app.draw(84, 24).text()
+    origin = r.pos
+    assert "At nine minutes" in keys(app, "/")
+    keys(app, *"keeper")
+    await settle(app)
+    first = app.draw(84, 24)
+    assert "1 / 3" in first.text() and "Tab list" in first.text()
+    assert any("hit" in piece.style for line in first.lines for piece in line)
+    assert "kettle" in keys(app, "down")
+    assert "Tab page" in keys(app, "tab")
+    assert "kettle" in keys(app, "tab")
+    assert r.pos == origin and not r.back and not r.match
+    assert keys(app, "escape") == before
+    keys(app, "/", *"keeper", "enter")
+    await settle(app)
+    keys(app, "n", "n")
+    last = r.pos
+    assert last != origin and len(r.back) == 1
+    assert keys(app, "u") == before
+    assert "kettle" in keys(app, "/", "up")
+    assert keys(app, "escape") == before
+    keys(app, "U")
+    assert r.pos == last
+
+
+async def test_search_preview_keeps_hit_above_images_and_bar(app, tmp_path):
+    app.prefs.illustrations = "On"
+    Image.new("RGB", (30, 40), "navy").save(tmp_path / "night.png")
+    path = tmp_path / "pages.md"
+    path.write_text(
+        "# Night\n\n![A](night.png)\n\nA shadow at the door.\n\n![B](night.png)\n\nWho is the visitor?\n\n![Visitor at night](night.png)",
+        encoding="utf8",
+    )
+    app.start(path)
+    await settle(app)
+    keys(app, "/", *"visitor")
+    await settle(app)
+    for step in ("down", "up"):
+        app.handle(step)
+        for size in [(80, 24), (32, 12), (110, 28), (20, 6)]:
+            out = app.draw(*size)
+            assert any("hit" in p.style for line in out.lines for p in line), out.text()
+    keys(app, "enter", "/", *"nonexistent")
+    await settle(app)
+    out = app.draw(80, 24)
+    assert "No matches" in out.text()
+    assert not any("hit" in p.style for line in out.lines for p in line)
+    keys(app, "escape")
+    assert app.reader.match
+
+
+async def test_search_returns_to_original_pdf_zoom(app, tmp_path):
+    path = tmp_path / "paper.pdf"
+    with pymupdf.open() as doc:
+        for line in ("First stop", "Last station"):
+            doc.new_page().insert_text((70, 75), line)
+        doc.save(path)
+    app.start(path)
+    await settle(app)
+    keys(app, "p", "w", "/", *"Last")
+    await settle(app)
+    assert "Tab page" not in app.draw(80, 24).text()
+    keys(app, "enter")
+    assert app.reader.picture is None and app.reader.pos.section == 1
+    keys(app, "u")
+    assert app.reader.picture.fits_width and app.reader.pos.section == 0
+    keys(app, "U")
+    assert app.reader.picture is None and app.reader.pos.section == 1
+
+
+async def test_go_bar_is_clickable_and_undoable(app):
+    app.start(DEMO)
+    await settle(app)
+    r = app.reader
+    before = r.pos
+    keys(app, "g")
+    page = app.draw(84, 24)
+    scale = [t for t in page.targets if t.action[0] == "seek"]
+    assert scale[0].action[1] == 0 and scale[-1].action[1] == 1
+    middle = scale[len(scale) // 2]
+    app.click(page.clicked(middle.y, middle.x))
+    assert app.panel is None and abs(r.progress.fraction(r.pos) - 0.5) < 0.02
+    keys(app, "u")
+    assert r.pos == before and not any(t.action[0] == "seek" for t in app.draw(84, 24).targets)
+
+
+async def test_focus_bookmarks_and_saved_place_follow_the_passage(app):
+    app.start(DEMO)
+    await settle(app)
+    r = app.reader
+    keys(app, "V", "j", "j", "b")
+    first = r.focus
+    keys(app, "j", "b")
+    assert first != r.focus
+    assert {a.pos for a in app.db.annotations(r.item.id)} == {first, r.focus}
+    app.save()
+    assert app.db.get(r.item.id).pos == r.focus
+    assert app.db.excerpt(r.item.id)
+
+
+async def test_wide_spread_reports_current_width(app):
+    app.start(DEMO)
+    await settle(app)
+    app.draw(116, 32)
+    app.handle("2")
+    assert "100 cells or wider" not in app.draw(116, 32).text()
+    assert app.reader.columns == 2
+
+
+async def test_closing_tool_panel_stops_helper_without_waiting_for_timeout(app, tmp_path):
+    import sys
+
+    app.start(DEMO)
+    await settle(app)
+    started = tmp_path / "started"
+    command = [
+        sys.executable,
+        "-c",
+        "import pathlib,sys,time; pathlib.Path(sys.argv[1]).touch(); time.sleep(60)",
+        str(started),
+    ]
+    app.tools.background("Dictionary", command)
+    async with asyncio.timeout(6):
+        while not started.exists():
+            await asyncio.sleep(0.02)
+    keys(app, "escape")
+    await asyncio.wait_for(settle(app), 3)
+    assert app.panel is None and not app.jobs

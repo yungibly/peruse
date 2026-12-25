@@ -8,8 +8,8 @@ cd peruse
 uv sync --locked --all-extras
 uv run peruse --demo
 uv run pytest -q
-uv run ruff check src tests docs
-uv run ruff format --check src tests docs
+uv run ruff check src tests docs packaging
+uv run ruff format --check src tests docs packaging
 uv build
 ```
 
@@ -42,4 +42,19 @@ CI installs the project on Linux, macOS and Windows. POSIX tests launch the actu
 
 The optional-tools job installs local converters and runs their integration tests. Unavailable optional helpers cause individual tests to skip locally. Graphics tests check output protocol framing and fallback cells. A native terminal check is still useful for cursor, color, mouse, zoom and display behavior in a particular emulator.
 
-Before distributing a build, review the licenses of all dependencies. In particular, [PyMuPDF](https://pymupdf.readthedocs.io/en/latest/about.html#license) is available under the GNU AGPL or a commercial license. This repository has no project license assigned.
+## Standalone builds
+
+Peruse is licensed under the [GNU AGPL, version 3](../LICENSE). Every [release](https://github.com/yungibly/peruse/releases) includes an sdist with the code, lockfile, sample and build scripts. `dependency-sources.tar` includes the matching PyMuPDF and MuPDF sources, the Python packages used by the reader and Nuitka. We use the standard CPython 3.12 runtime. See `NOTICE.txt` and `licenses/` in a binary archive for the precise versions and license texts. Checksums for all downloads are in `SHA256SUMS`.
+
+Use a clean checkout of the release tag, Python 3.12, a C compiler, uv and the commands below. The [native workflow](../.github/workflows/release.yml) records the host and target matrix. Build on the target operating system and architecture. On Windows, use the Visual Studio C++ build tools. On macOS, use the Xcode command line tools.
+
+```sh
+uv sync --locked --no-dev --group native --extra comics --no-editable --reinstall-package peruse-reader --python 3.12
+uv run --no-sync python packaging/compile.py
+uv run --no-sync python packaging/smoke.py build/native/launcher.dist/peruse
+uv run --no-sync python packaging/archive.py Linux-x86_64
+```
+
+On Windows, use `peruse.exe` in the smoke test. Substitute the correct target label for the last command. Keep the entire resulting folder together. To generate corresponding source downloads, run `uv build --sdist` and `uv run --no-sync python packaging/archive.py sources`.
+
+Pull requests exercise the unpacked programs and the generated Homebrew formula. A matching `vX.Y.Z` tag publishes these files after the checks pass. Only the tap job uses the repository secret `BREW_TAP_TOKEN` to check out and update `yungibly/homebrew-tap`. The final job installs the published formula from the public tap.

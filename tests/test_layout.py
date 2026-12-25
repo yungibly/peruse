@@ -197,6 +197,82 @@ def test_heading_and_single_orphan_move_together():
     assert page.after == Position(0, 1)
 
 
+def test_omitted_plates_keep_offsets_without_adding_blank_lines():
+    missing = Block("", "placeholder")
+    book = Book(
+        Metadata("Test"),
+        [
+            Section("One", [Block("Before"), missing, missing, Block("After"), missing]),
+            Section("Two", [missing, Block("Next"), missing]),
+        ],
+    )
+    layout = Layout(book, 40)
+    leaf = layout.page(Position(), 10)
+    assert [row.text if row else None for row in leaf.rows] == [
+        "Before",
+        None,
+        "After",
+        None,
+        None,
+        "Next",
+    ]
+    assert layout.clamp(Position(0, 1, 12)) == Position(0, 3)
+    assert layout.clamp(Position(1, 2)) == Position(1, 1)
+    assert layout.move(Position(0, 3), 1) == Position(1, 1)
+    assert layout.move(Position(1, 1), -2) == Position()
+    assert layout.backfill(Position(1, 1), 3) == Position()
+
+
+def test_only_complete_verse_lines_use_the_margin():
+    line = "Deep into that darkness peering, long I stood there wondering, fearing,"
+    long = line + " A much longer line continues."
+    verse = Block(f"{line}\n{long}", "verse")
+    rows = list(wrap(verse, 0, 0, 68, verse_margin=10))
+    assert rows[0].text == line
+    assert len(rows) == 3 and len(rows[-1].prefix) > len(rows[1].prefix)
+    assert all(cells(row.prefix + row.text) <= 68 for row in rows[1:])
+    assert all(verse.text[row.pos.offset : row.end] == row.text for row in rows)
+    assert list(wrap(Block(line), 0, 0, 68, verse_margin=10)) == list(wrap(Block(line), 0, 0, 68))
+
+
+def test_image_and_caption_share_space_and_turn_together():
+    image = Block("Plate", "image", image="source")
+    caption = Block("First\nSecond", "caption")
+    blocks = [Block("Introduction"), image, caption, Block("After")]
+    layout = Layout(Book(Metadata("Title"), [Section("Gallery", blocks)]), 50)
+    first = layout.page(Position(), 7, thumbnails=3)
+    assert first.after == Position(0, 1)
+    second = layout.page(first.after, 7, thumbnails=3)
+    assert [r.text for r in second.rows if r] == ["Plate", "First", "Second"]
+    tight = layout.page(Position(), 8, thumbnails=3)
+    assert tight.after == Position(0, 3)
+    tall = layout.page(first.after, 6, thumbnails=4)
+    assert tall.after == Position(0, 2, len("First\n"))
+
+
+def test_focus_passages_respect_dialogue_names_stanzas_and_cjk():
+    sentences = [
+        "“My dear Mr. Bennet,” she said in a quiet voice, “are you listening?”",
+        "He looked up from his long letter and nodded in reply.",
+        "She folded her hands together, then began again.",
+    ]
+    verse = "First line.\nSecond line.\nThird line."
+    cjk = "雨が降る。風が吹く。海が見える。" * 4
+    blocks = [
+        Block("Opening", "h2"),
+        Block(" ".join(sentences)),
+        Block("·", "rule"),
+        Block(verse, "verse"),
+        Block(cjk),
+    ]
+    layout = Layout(Book(Metadata("Story"), [Section("Chapter", blocks)]), 16)
+    rows = [row for row in layout.page(Position(), 100).rows if row]
+    passages = layout.passages(rows)
+    assert [
+        blocks[start.block].text[start.offset : end.offset].strip() for start, end in passages
+    ] == sentences + [verse] + ["雨が降る。", "風が吹く。", "海が見える。"] * 4
+
+
 def test_late_search_and_illustration_captions():
     book = Book(
         Metadata("Test"),

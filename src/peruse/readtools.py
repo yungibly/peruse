@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import shutil
-import subprocess
 import threading
 import webbrowser
 from collections.abc import Sequence
+from copy import copy
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,6 +19,7 @@ from .model import BookError, Position
 from .panels import Choice, Excerpt, Field, Panel
 from .pictures import Picture
 from .reading import Link
+from .screen import Screen
 
 
 def location(r, pos):
@@ -40,9 +42,14 @@ class Results(Sequence[Choice]):
         if isinstance(index, slice):
             return [self[i] for i in range(*index.indices(len(self)))]
         hit = self.hits[index]
-        right = location(self.reader, hit.pos)
-        if self.reader.book.page:
-            right = "p. " + right
+        r = self.reader
+        right = r.chapter_title(r.chapter_at(hit.pos))
+        if r.book.page:
+            right = "p. " + location(r, hit.pos)
+        elif r.book.start and hit.pos < r.book.start:
+            right = "Front matter"
+        elif right == r.book.meta.title:
+            right = location(r, hit.pos)
         return Choice(hit.snippet, index, right=right, hit=hit.highlight)
 
 
@@ -88,23 +95,28 @@ class ReadTools:
 
         options = [
             Choice(
-                e.title,
+                r.chapter_title(index),
                 e.pos,
                 right=location(r, e.pos),
                 level=e.depth,
+                keywords=e.title,
             )
-            for e in r.toc
+            for index, e in enumerate(r.toc)
         ]
 
         def preview(pos):
             blocks = r.book.sections[pos.section].blocks
             paragraphs = []
             for b in blocks[pos.block : pos.block + 10]:
-                if not b.kind.startswith("h") and b.kind not in {"image", "rule"}:
+                if (
+                    b.text.strip()
+                    and not b.kind.startswith("h")
+                    and b.kind not in {"image", "rule", "caption"}
+                ):
                     paragraphs.append(b.text[:900].strip())
                 if sum(map(len, paragraphs)) > 500:
                     break
-            return Excerpt(r.toc[r.chapter_at(pos)].title, "  ".join(paragraphs))
+            return Excerpt("", "  ".join(paragraphs))
 
         self.app.present(
             Panel(
@@ -163,6 +175,7 @@ class ReadTools:
 
         def prompt():
             self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
+            self.app.panel.progress = r.progress.fraction(r.pos)
 
         prompt()
 
@@ -173,8 +186,7 @@ class ReadTools:
             pos = hit.pos
             excerpt, start = hit.context(r.book, 220, 450)
             end = pos.offset + hit.length
-            title = r.toc[r.chapter_at(pos)].title
-            return Excerpt(title, excerpt[:1100], (pos.offset - start, end - start))
+            return Excerpt("", excerpt[:1100], (pos.offset - start, end - start))
 
         p = Panel(
             "Find in book",
@@ -185,7 +197,7 @@ class ReadTools:
             message="Type to search across all chapters.",
             placeholder="Search",
             preview=preview,
-            footer=[("Enter", "go"), ("↑ ↓", "select"), ("Ctrl+R", "regex"), ("Esc", "back")],
+            footer=[("Enter", "go"), ("Tab", "page"), ("Ctrl+R", "regex"), ("Esc", "back")],
         )
         self.app.present(p)
         self.search_changed()
@@ -246,6 +258,30 @@ class ReadTools:
 
         self.app.run_task(run())
 
+    def draw_search(self, out):
+        panel, reader = self.app.panel, self.r
+        if panel.entries:
+            # A preview and its resize should leave the saved position and
+            # the page history of the current session untouched.
+            hit = panel.entries.hits[panel.index]
+            reader = copy(reader)
+            reader.visited, reader._stops = [], {}
+            reader.focus = None
+            self.place_hit(reader, hit, remember=False)
+            # Lay out a real shorter page so that images or blank blocks
+            # cannot push a match behind the search field.
+            page = Screen(out.w, out.h - 2, out.theme, out.plain)
+            reader.draw(page)
+            out.lines[: page.h] = page.lines
+            out.graphics = page.graphics
+        else:
+            if reader.match and panel.field.value.strip():
+                reader = copy(reader)
+                reader.visited, reader._stops = [], {}
+                reader.match = None
+            reader.draw(out)
+        panel.find_bar(out, self.app.prefs.width)
+
     def found(self, i):
         if self.pending and self.app.panel and self.app.panel.tag == "search":
             self.app.panel.selected = 1
@@ -259,6 +295,12 @@ class ReadTools:
             self.stop.set()
         r.result = i % len(r.results)
         hit = r.results[r.result]
+        self.place_hit(r, hit, remember=bool(self.app.panel) or not r.match)
+        self.app.panel = None
+        self.app.say(f"{r.result + 1} of {len(r.results)}   n next   N previous   u back")
+
+    @staticmethod
+    def place_hit(r, hit, remember):
         start = r.layout.move(hit.pos, -min(3, r.height // 4))
         # Context may be a previous scanned page or an illustration that
         # takes the entire remaining column. Keep the match visible.
@@ -267,11 +309,9 @@ class ReadTools:
         preview = r.layout.page(start, r.height, getattr(r, "thumbnail_height", 0))
         if preview.after is not None and preview.after <= hit.pos:
             start = hit.pos
-        r.move_to(start, True, text=True)
+        r.move_to(start, remember, text=True)
         r.match = hit.pos, hit.length
         r.match_end = hit.end
-        self.app.panel = None
-        self.app.say(f"{r.result + 1} of {len(r.results)}   n next   N previous")
 
     def next_hit(self, direction):
         if self.r.results:
@@ -376,7 +416,7 @@ class ReadTools:
             pos = hit.pos
             text, _ = hit.context(r.book)
         if kind == "bookmark":
-            pos = r.match[0] if r.match else r.pos
+            pos = r.match[0] if r.match else r.focus or r.pos
             existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
             if existing:
                 self.db.delete_annotation(existing.id)
@@ -521,17 +561,7 @@ class ReadTools:
                 )
                 return
 
-            def lookup():
-                result = subprocess.run(
-                    ["sdcv", "-n", "--", text],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=False,
-                    timeout=10,
-                )
-                return result.stdout.decode("utf8", "replace").strip() or "No definition found."
-
-            self.background(text, lookup)
+            self.background(text, ["sdcv", "-n", "--", text])
 
         if initial.strip() and len(initial.split()) == 1:
             query(initial)
@@ -540,14 +570,58 @@ class ReadTools:
                 "Dictionary", query, initial, placeholder="Look up a word", verb="look up"
             )
 
-    def background(self, title, work):
+    def background(self, title, command, raster=None):
         self.app.message(title, "Working…")
         p = self.app.panel
 
         async def run():
             try:
-                p.body = await asyncio.to_thread(work)
-            except (OSError, subprocess.SubprocessError, BookError) as exc:
+                data = await asyncio.to_thread(raster) if raster else None
+                if self.app.panel is not p or not self.app.running:
+                    return
+                # Single-page OCR suffers from thread contention on many-core
+                # hosts. Leave an explicit user setting alone.
+                env = os.environ.copy()
+                if raster:
+                    env.setdefault("OMP_THREAD_LIMIT", "1")
+                proc = await asyncio.create_subprocess_exec(
+                    *command,
+                    env=env,
+                    stdin=asyncio.subprocess.PIPE if raster else asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                task = asyncio.create_task(proc.communicate(data))
+                try:
+                    async with asyncio.timeout(45 if raster else 10):
+                        while not task.done():
+                            if self.app.panel is not p or not self.app.running:
+                                return
+                            await asyncio.wait([task], timeout=0.15)
+                    output = task.result()[0].decode("utf8", "replace")
+                finally:
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    await asyncio.gather(task, return_exceptions=True)
+                if raster and proc.returncode:
+                    raise BookError("Tesseract could not read this page. Check its language data.")
+                if raster:
+                    p.body = (
+                        "\n\n".join(clean(b) for b in output.split("\n\n")).strip()
+                        or "No text found."
+                    )
+                else:
+                    p.body = output.strip() or "No definition found."
+            except TimeoutError:
+                p.body = (
+                    "Recognition took too long. Try another page."
+                    if raster
+                    else "Dictionary lookup took too long."
+                )
+            except (OSError, BookError) as exc:
                 p.body = str(exc)
 
         self.app.run_task(run())
@@ -566,16 +640,6 @@ class ReadTools:
             image = r.book.image(picture.key) if picture.key else r.book.page(picture.index, 1800)
             buf = io.BytesIO()
             image.save(buf, format="PNG")
-            result = subprocess.run(
-                ["tesseract", "stdin", "stdout"],
-                input=buf.getvalue(),
-                capture_output=True,
-                check=False,
-                timeout=45,
-            )
-            if result.returncode:
-                raise BookError("Tesseract could not read this page. Check its language data.")
-            output = result.stdout.decode("utf8", "replace")
-            return "\n\n".join(clean(b) for b in output.split("\n\n")).strip() or "No text found."
+            return buf.getvalue()
 
-        self.background("Recognized text", recognize)
+        self.background("Recognized text", ["tesseract", "stdin", "stdout"], recognize)

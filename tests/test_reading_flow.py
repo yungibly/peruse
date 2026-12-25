@@ -13,6 +13,7 @@ from peruse.formats import ebooks
 from peruse.layout import Layout, cells, wrap
 from peruse.library import Item, Library, Progress
 from peruse.model import Block, Book, Entry, Metadata, Position, Section
+from peruse.pictures import Picture
 from peruse.reading import Preferences, Reading
 from peruse.screen import Screen
 
@@ -114,6 +115,251 @@ def test_ordinary_books_keep_their_preface_and_footer():
         "Original",
     )
     assert book.start is None and book.backmatter is None
+
+
+def test_opening_heading_replaces_duplicate_footer_but_keeps_progress_controls():
+    opening = Position(0, 1)
+    book = Book(
+        Metadata("Travel"),
+        [
+            Section(
+                "Travel",
+                [
+                    Block("Preface"),
+                    Block("\n\nCHAPTER I.", "h2"),
+                    Block("harbour " * 22000),
+                ],
+            )
+        ],
+        [Entry("Chapter I", opening)],
+        start=opening,
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(first := Screen(80, 24))
+    assert "CHAPTER I." in first.text() and not first.lines[-1]
+    reader.draw(settings := Screen(80, 24), preview_footer=True)
+    assert settings.text().splitlines()[-1].strip() == "0%"
+    reader.prefs.minutes = True
+    reader.draw(timed := Screen(80, 24))
+    assert "left" in timed.text().splitlines()[-1]
+    reader.prefs.minutes = False
+    assert reader.turn(1)
+    reader.draw(second := Screen(80, 24))
+    footer = second.text().splitlines()[-1]
+    assert "Chapter I" in footer and "<1%" in footer
+    assert second.clicked(23, footer.index("Chapter")) == ("key", "t")
+    assert second.clicked(23, footer.index("%")) == ("key", "g")
+    reader.move_to(Position(), True)
+    reader.draw(front := Screen(80, 24))
+    assert "Front matter" in front.text().splitlines()[-1]
+
+
+def test_visible_heading_does_not_repeat_at_later_chapter_or_end():
+    second = Position(0, 2)
+    blocks = [Block("A", "h1"), Block("tide " * 500), Block("Bay", "h2"), Block("low " * 500)]
+    book = Book(
+        Metadata("Harbour"),
+        [Section("Bay", blocks)],
+        [Entry("A", Position()), Entry("Bay", second)],
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(first := Screen(80, 24))
+    assert not first.lines[-1]
+    reader.move_to(second, True)
+    reader.draw(page := Screen(80, 24))
+    assert page.text().count("Bay") == 1
+    assert page.text().splitlines()[-1].strip().endswith("%")
+    reader.end()
+    reader.draw(last := Screen(80, 24))
+    assert "Bay" in last.text() and "End" in last.text().splitlines()[-1]
+
+
+@pytest.mark.parametrize("cols,rows,count", [(80, 24, 3), (116, 32, 4)])
+def test_opening_stanzas_keep_their_last_line_across_turn_and_resume(cols, rows, count):
+    start = Position(0, 1)
+    blocks = [Block("Preface"), Block("\n\nThe Poem", "h2")]
+    for i in range(9):
+        blocks.append(Block(f"{i} first\nsecond\nthird\nfourth\nfifth\n\xa0\xa0refrain", "verse"))
+    book = Book(
+        Metadata("Verse"),
+        [Section("Verse", blocks)],
+        [Entry("The Poem", start)],
+        start=start,
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(first := Screen(cols, rows))
+    assert first.text().count("refrain") == count
+    assert reader.after == Position(0, count + 2)
+    assert reader.text_points[-1][0] == rows - 2 and not first.lines[-1]
+    assert reader.turn(1)
+    reader.draw(second := Screen(cols, rows))
+    reopened = replace(_item(book), opened=1, status="reading", pos=reader.pos)
+    resumed = Reading(book, reopened, Preferences(), [])
+    resumed.draw(Screen(cols, rows))
+    assert resumed.turn(-1)
+    resumed.draw(previous := Screen(cols, rows))
+    assert resumed.pos == start and previous.text() == first.text()
+    assert resumed.turn(1)
+    resumed.draw(again := Screen(cols, rows))
+    assert again.text() == second.text()
+
+
+def test_verse_overhang_preserves_alignment_and_selection_after_resize():
+    line = "Deep into that darkness peering, long I stood there wondering, fearing,"
+    book = Book(Metadata("Verse"), [Section("Verse", [Block(f"Opening\n{line}", "verse")])])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(page := Screen(80, 24))
+    assert line in page.text()
+    y, x, *_ = reader.text_points[1]
+    assert 2 <= x == reader.text_points[0][1] and x + cells(line) <= 78
+    reader.select_words(reader.word_at(y, x), reader.word_at(y, x + cells(line) - 1))
+    assert reader.quote() == (Position(0, 0, 8), line)
+    reader.draw(Screen(74, 24))  # Same prose width, less space in the margins.
+    assert len(reader.rows) == 3 and reader.quote() == (Position(0, 0, 8), line)
+
+
+@pytest.mark.parametrize("spread,cols", [(False, 80), (True, 124)])
+def test_focus_steps_keep_text_still_and_reverse_across_pages(spread, cols):
+    blocks = [Block("Heading", "h2"), *(Block(f"Passage {i}") for i in range(1, 22))]
+    book = Book(Metadata("Heading"), [Section("Heading", blocks)])
+    reader = Reading(book, _item(book), Preferences(spread=spread), [])
+    reader.draw(initial := Screen(cols, 12))
+    reader.automatic = True
+    reader.toggle_focus()
+    assert not reader.automatic and reader.focus == Position(0, 1)
+    assert not reader.step_focus(-1)
+    positions = []
+    for index in range(1, 22):
+        reader.draw(page := Screen(cols, 12))
+        positions.append(reader.pos)
+        if reader.pos == Position():
+            assert page.text() == initial.text()
+        active = [p.text for line in page.lines[:-1] for p in line if "muted" not in p.style]
+        assert active == [f"Passage {index}"]
+        assert reader.step_focus(1) == (index < 21)
+    for index in range(20, 0, -1):
+        assert reader.step_focus(-1)
+        reader.draw(Screen(cols, 12))
+        assert (reader.pos, reader.focus) == (positions[index - 1], Position(0, index))
+    reader.toggle_focus()
+    reader.draw(again := Screen(cols, 12))
+    assert reader.focus is None and again.lines == initial.lines
+
+
+def test_focus_tracks_search_selection_and_a_smaller_window():
+    blocks = [Block(f"Stanza {i}\nA second line.", "verse") for i in range(8)]
+    book = Book(Metadata("Verse"), [Section("Title", blocks)])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.match = Position(0, 4, 3), 2
+    reader.toggle_focus()
+    assert reader.focus == Position(0, 4)
+    assert reader.step_focus(1) and reader.match is None
+    reader.draw(full := Screen(80, 24))
+    reader.draw(small := Screen(50, 9))
+    assert reader.focus == Position(0, 5) and "Stanza 5" in small.text()
+    reader.draw(restored := Screen(80, 24))
+    assert restored.lines == full.lines
+    reader.draw(Screen(50, 9))
+    assert reader.step_focus(1)
+    reader.draw(Screen(50, 9))
+    reader.start_selection()
+    assert reader.quote() == (Position(0, 6), "Stanza 6")
+
+
+def test_focus_splits_long_prose_within_a_line_without_reflow():
+    first = "She went home."
+    second = "Mr. Pym stayed."
+    block = Block(f"{first} {second} " + "The tide rose. " * 30)
+    book = Book(Metadata("Title"), [Section("Title", [block])])
+    reader = Reading(book, _item(book), Preferences(width=40), [])
+    reader.draw(plain := Screen(80, 24))
+    reader.toggle_focus()
+    assert reader.step_focus(1)
+    reader.draw(focused := Screen(80, 24))
+    assert focused.text() == plain.text()
+    assert reader.focus == Position(0, 0, len(first) + 1)
+    active = [p.text for line in focused.lines[:-1] for p in line if "muted" not in p.style]
+    assert "".join(active).strip() == second
+
+
+def test_focus_history_restores_the_active_passage_and_adapts_to_a_shorter_window():
+    blocks = [Block(f"Paragraph {i}") for i in range(30)]
+    book = Book(Metadata("Title"), [Section("Title", blocks)])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.toggle_focus()
+    for _ in range(6):
+        reader.step_focus(1)
+    reader.draw(first := Screen(80, 24))
+    assert reader.focus == Position(0, 6)
+    reader.move_to(Position(0, 18), True, text=True)
+    reader.draw(Screen(80, 24))
+    assert reader.step_focus(1)
+    assert reader.jump_history(True)
+    reader.draw(back := Screen(80, 24))
+    assert back.lines == first.lines
+    assert reader.jump_history(False)
+    reader.draw(Screen(40, 8))
+    assert reader.focus == Position(0, 19)
+    assert reader.jump_history(True)
+    reader.draw(narrow := Screen(40, 8))
+    assert reader.focus == Position(0, 6) and "Paragraph 6" in narrow.text()
+    reader.draw(full := Screen(80, 24))
+    assert full.lines == first.lines
+
+
+def test_resume_position_saves_focus_without_enabling_the_mode_for_another_session():
+    blocks = [Block("Heading", "h1"), Block("First"), Block("Second")]
+    book = Book(Metadata("Title"), [Section("Title", blocks)])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(Screen(80, 24))
+    reader.toggle_focus()
+    reader.dirty = False
+    reader.step_focus(1)
+    assert reader.dirty and reader.resume_pos == Position(0, 2) and reader.pos == Position()
+    reopened = replace(reader.item, opened=1, status="reading", pos=reader.resume_pos)
+    resumed = Reading(book, reopened, Preferences(), [])
+    resumed.draw(Screen(80, 24))
+    assert resumed.rows[0].text == "Second" and resumed.focus is None
+    reader.dirty = False
+    reader.toggle_focus()
+    assert reader.dirty and reader.resume_pos == reader.pos
+
+
+def test_jump_to_text_on_same_page_remembers_explicit_picture_and_pan():
+    book = Book(Metadata("Title"), [Section("Page 1", [Block("Searchable text")])])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.explicit_page = True
+    reader.picture = Picture(0)
+    reader.picture.adjust("w")
+    reader.picture.adjust("down")
+    pan = reader.picture.y
+    reader.move_to(Position(), jump=True, text=True)
+    assert not reader.picture and not reader.explicit_page
+    assert reader.jump_history(True)
+    assert reader.explicit_page and reader.picture.fits_width and reader.picture.y == pan
+    assert reader.jump_history(False)
+    assert not reader.picture and not reader.explicit_page
+
+
+def test_navigation_labels_are_tidy_without_changing_the_original_text():
+    titles = ["PRIDE. and PREJUDICE", "CHAPTER IX.", "THE FULL PROJECT GUTENBERG™ LICENSE"]
+    book = Book(
+        Metadata("Pride and Prejudice"),
+        [Section("Story", [Block(title, "h2") for title in titles])],
+        [Entry(title, Position(0, i)) for i, title in enumerate(titles)],
+        start=Position(0, 1),
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    assert [reader.chapter_title(i) for i in range(3)] == [
+        "Front matter",
+        "Chapter IX",
+        "Project Gutenberg license",
+    ]
+    assert reader.chapter == "Chapter IX" and [entry.title for entry in reader.toc] == titles
+    reader.draw(page := Screen(80, 24))
+    assert "CHAPTER IX." in page.text()
 
 
 def test_illustration_captions_remain_searchable_but_distinct_from_dialogue(tmp_path):
