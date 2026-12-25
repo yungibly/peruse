@@ -29,8 +29,13 @@ def collection(home):
             ("An Atlas of Tides", "Joseph Hale", 0.24),
         ):
             path = folder / f"{title}.md"
+            page = (
+                "\n\nBy noon the sea had drawn a new coastline."
+                if title == "An Atlas of Tides"
+                else ""
+            )
             path.write_text(
-                f"---\ntitle: {title}\nauthor: {author}\n---\n\n# {title}", encoding="utf8"
+                f"---\ntitle: {title}\nauthor: {author}\n---\n\n# {title}{page}", encoding="utf8"
             )
             item = db.add(path)
             if progress:
@@ -98,6 +103,9 @@ def exercise(home, dest):
         capture("reading", "The Night Ferry", "pears", "0%")
         peek("press", "Enter")
         capture("footnote", "Our school", "teaching my brother")
+        peek("resize", "31x11")
+        capture("footnote-small", "[1]", "Our school")
+        peek("resize", "86x24")
         peek("press", "Esc", ",", "Down")
         capture("preferences", "Reading preferences", "Column width", "At nine minutes")
         peek("press", "Esc")
@@ -105,19 +113,30 @@ def exercise(home, dest):
         peek("press", "a")
         capture("selection", "Add note", "nine minutes past eleven")
         peek("paste", "A late crossing")
+        peek("click", "season")
+        capture("draft", "Add note", "A late crossing")
         peek("press", "Enter", "B")
         capture("marks", "A late crossing")
         peek("do", "press:Esc", "press:/", "type:keeper", "wait:1 / 3")
         capture("search", "Find in book", "keeper", "light")
         peek("press", "Down", "Enter")
         peek("wait", "kettle")
-        peek("press", "u", "Tab")
+        peek("press", "u", "Home", "v", "Down", "Space", "Down", "Down", "/")
+        peek("wait", "1 / 1")
+        capture("phrase", "Find in book", "pears.", "last crossing")
+        peek("press", "Enter", "a")
+        capture("quotation", "Add note", "pears.", "last crossing")
+        peek("press", "Esc", "Esc", "Tab")
         peek("resize", "86x16")
         capture("library", "Library", "The Night Ferry", "An Atlas of Tides", "Read")
         peek("click", "--right", "Orchards")
         capture("actions", "Northern Orchards", "favorite")
         peek("press", "Esc")
         peek("sizes", "36x12", "80x24", "142x38", "--png", dest / "shelf-sizes.png")
+        peek("press", "x", "Tab", "Ctrl+p")
+        peek("wait", "Switch books")
+        peek("do", "type:atlas", "press:Enter", "wait:new coastline")
+        capture("switch", "An Atlas of Tides", "new coastline")
         exit_reader()
 
         for label, mode in (

@@ -4,7 +4,11 @@
 
 Launch `peruse` with no arguments. Press **Enter** to browse or **d** to try *The Night Ferry*. The sample includes a footnote on its first page in a typical 80×24 terminal. Press **Enter** on that page to read the note, then **Esc** to return.
 
-Peruse saves your position periodically and when you leave a book. A plain `peruse` resumes your most recent available book, or shows the library if you finished it. To go straight to the shelf, run `peruse -l`.
+![A footnote opens underneath its reference while the paragraph stays visible](footnote.png)
+
+Peruse saves your position periodically and when you leave a book. A plain `peruse` resumes your most recent available book, or shows the library if you finished it. Once you’ve added your own books, they take priority over the sample. To go straight to the shelf, run `peruse -l`.
+
+On the first open, Peruse looks for the EPUB start-of-text landmark or guide. It can also recognize the opening of many Project Gutenberg books and separate a trailing license from reading progress. **Home** goes to the front, **J** to the start of the text. You can still search the whole file, browse the contents and read the license from the completion menu.
 
 ## Getting around
 
@@ -14,8 +18,8 @@ Peruse saves your position periodically and when you leave a book. A plain `peru
 | **←**, **h**, **Backspace**, **PgUp**, **Ctrl+B** | Previous page |
 | **↓**, **j** / **↑**, **k** | Next or previous line |
 | **Ctrl+D** / **Ctrl+U** | Half a screen down or up |
-| **Home** / **End** or **G** | Beginning or end |
-| **t** | Contents. Type **/** to filter entries |
+| **Home** / **J** / **End** or **G** | Beginning of file, start of text or last page of the text |
+| **t** | Preview chapters in the contents. Type **/** to filter entries |
 | **L** or **]** / **H** or **[** | Next or previous chapter |
 | **g** | Jump. Enter a chapter number, a physical page number for paged files, or a percentage such as `42%` |
 | **/** | Search the whole book, including illustration captions. Press **Ctrl+R** to switch between text and regular expressions |
@@ -26,48 +30,70 @@ Peruse saves your position periodically and when you leave a book. A plain `peru
 | **O** | Recognize text on the current scan or open picture with Tesseract |
 | **i** | Metadata, file location, shelves and reading time |
 | **r** | Reload the file at the current location |
-| **Tab** / **o** | Library or file browser |
+| **Ctrl+P** | Switch books. Press **Enter** to go back to the previous book or type to filter |
+| **Tab** / **o** / **.** | Library, file browser or the current book’s folder |
 | **?**, **:** or **F1** | Searchable command list in the reader, library or browser |
 | **Esc** | Back out of the current view or clear a search highlight |
 | **q** | Quit from the book or library. Inside most panels, this returns to the previous view |
 | **Ctrl+C** | Exit even while typing |
 | **Ctrl+L** | Repaint the terminal |
 
-In a text field, use **↑** and **↓** to choose a result, **Enter** to accept and **Esc** to cancel. Use **Ctrl+U** to clear back to the start, **Ctrl+W** to remove a word, and **Home** or **End** to move the cursor. You can paste a path, query or note.
+In a text field, use **↑** and **↓** to choose a result or move between lines in a note. **Enter** accepts and **Esc** cancels. Use **Ctrl+U** to clear back to the start, **Ctrl+W** to remove a word, and **Home** or **End** to move the cursor. You can paste a path, query or note.
+
+The wheel scrolls the book. In terminals at least 72 cells wide, click the outer two cells on either side of a text page to turn back or forward. Footer shortcuts are clickable. Right-click the margin for commands.
+
+### Finding a passage
+
+![Search results for keeper with the selected passage in context](search.png)
+
+Press **/** and type a few words. Results begin near your current place. Move through previews with **↑ ↓**, then press **Enter** to go there. Press **/** again to revisit the list or type a new query. Cancelling with **Esc** keeps the previous results available to **n** and **N**.
+
+Plain search ignores case, Latin accents, discretionary hyphens and differences in whitespace. It matches straight and curly quotation marks, canonically equivalent Unicode spellings and phrases across paragraphs in the same section. Regular expressions run on individual source blocks. Large searches use compact position records, with a limit of one million hits. Expensive regular expressions time out.
 
 ### Page view and pictures
 
-Use **+** and **−** to zoom and **0** to fit the image again. Arrow keys or **h j k l** pan while zoomed. **Space** and **Backspace** turn full pages. At fit size, **←** and **→** also turn full pages. **p** or **Esc** returns to text or closes the illustration. Open a short footnote with **Enter** or click its reference. External web links ask before opening a browser.
+Use **+** and **−** to zoom, **w** to fit the width across page turns, and **0** to fit the whole page. Arrow keys or **h j k l** pan while zoomed. **Space** and **Backspace** turn full pages. At fit size, **←** and **→** also turn full pages. **Esc** first resets zoom. At fit size it closes a picture, returns to available text, or opens the library for an image-only page. **p** returns directly to text when available. Try **O** to recognize text on scans.
+
+Inline illustrations default to Auto. A compatible graphics terminal can display pictures alongside the prose. In other terminals, captions keep the page clear. Use **p** to inspect an illustration, or choose On in the preferences to see previews made of terminal characters.
+
+Open a footnote with **Enter** or click its reference. Use **↑ ↓** to read long notes and **Esc** to close. External web links ask before opening a browser.
 
 PDF reading order, repeated headers, columns and notes are inferred from the text layer. Switch to the original page for unusual layouts, formulas, diagrams and scans. A scanned cover automatically gives way to reflowed text on the next readable page. An explicitly selected page view stays on until you change it. Office and slide files are read as text, tables, images and notes. Their original page designs are not reproduced. Some math is simplified to Unicode or kept as source. Static SVG support excludes scripts and external references in embedded diagrams.
 
 ### Annotations
 
 - **b** toggles a bookmark at your place. **a** writes a note on the first visible line or the active search result.
-- **v** starts a selection. Move with **↑ ↓** and use **← →** to select individual words. Press **Space** to anchor one end and move to extend. **Enter** highlights, **a** annotates, **d** looks up a word and **y** sends the passage to your terminal clipboard with OSC 52. Some terminals disable clipboard access.
-- **B** opens marks in the book. **Enter** jumps, **i** shows the full note, **e** edits, **D** asks before deletion, and **x** exports Markdown to a new file. In the library, **B** combines all books.
+- **v** starts a selection. Move with **↑ ↓** and use **← →** to select individual words. Press **Space** to anchor one end and move to extend. You can also drag across a passage or right-click a word. **?** shows selection actions.
+- **Enter** highlights, **a** annotates, **/** finds the selected text, **d** looks up a word and **y** sends the passage to your terminal clipboard with OSC 52. Some terminals disable clipboard access.
+- **B** opens marks in the book and focuses the mark you just saved. Use **/** to find a quotation or note and **Tab** to leave the search field on a match. **Enter** jumps, **i** shows the full note, **e** edits, **D** asks before deletion, and **x** exports Markdown to a new file. In the library, **B** combines all books.
 - **d** outside selection mode opens a dictionary prompt. This uses local dictionaries and the optional `sdcv` program.
 
-Selections refer to the source passage across line wraps. If a resize makes a selection too large to fit, Peruse clears it with a warning. Search operates on individual text blocks, ignores case and starts near your current position. Large searches use compact location records, with a limit of one million hits. Expensive regular expressions time out.
+Selections refer to the source passage across line wraps. If a resize makes a selection too large to fit, Peruse clears it with a warning.
 
 ## The library
 
-Use **o** to open the file browser. **Enter** descends into a folder or opens a book. **←** goes up one level, **~** jumps home, **.** toggles hidden files, and **g** accepts a path. To follow a folder, go inside and press **a**, then confirm. Folder imports skip standalone images so cover art stays out of the library. Open any image directly to add it.
+Use **o** to open the file browser. **Enter** descends into a folder or opens a book. **←** goes up one level, **~** jumps home, **.** toggles hidden files, and **g** accepts a path. You can also paste a path on the welcome screen. To follow a folder, go inside and press **a**, then confirm. Folder imports skip hidden files, hidden folders and standalone images so cover art stays out of the library. Open any of these files directly to add it.
 
 | On the shelf | Action |
 | --- | --- |
 | **Enter** / **c** | Read the selection or continue your most recent book |
 | **/** | Match words in title, author, series or path. **Tab** keeps the results while you use shelf commands. **Esc** clears the filter |
 | **s** | Sort by recent, title, author, series, progress or date added |
-| **f** | Show all, in progress, new, favorites, finished, missing or a named shelf |
-| **S** | Create a shelf or toggle membership. A book can belong to several. Empty shelves disappear |
+| **f** | Browse by status, favorites, shelf, author, series, format or folder |
+| **e** or right-click | Actions for the current book or selection. Also works on a file or folder in the browser |
+| **x** / **X** | Select one book and move down, or select or clear all results. **Esc** clears your selection before clearing filters |
+| **S** | Create a shelf or toggle membership. Choose a shelf and press **r** to rename or **D** to remove it. Books and notes stay in the library |
 | **\*** / **F** | Toggle favorite or finished status. Also works while reading |
 | **i** / **I** | Book details or collection totals and reading time |
-| **r** / **R** | Refresh tracked locations or stop tracking a folder |
+| **r** / **R** | Refresh locations or manage tracked folders. In the folder list, **m** relocates an offline folder and **D** stops tracking |
 | **E** | Review the latest import errors |
 | **D** | Forget a book, including its reading history and notes, after confirmation |
 
-A tracked book that disappears stays in the library marked missing. If the original path is gone, a rescan or direct open can reconnect an identical file by its contents. Separate copies stay separate while both exist. An edit in place preserves existing history. If the document's structure changes, old positions may point to different text. A forgotten path is excluded from automatic imports until you open or add that file explicitly. Forgetting or untracking never deletes book files.
+To organize a series, press **f**, choose the series, press **X** and then **S**. Favorites, finished status and forgetting also work on selections. **e** → **Mark unread** resets progress while keeping notes, bookmarks and reading time. A book can belong to several shelves. Empty shelves disappear.
+
+A book that disappears stays in the library marked missing. If it has moved outside the tracked folders, press **Enter** on the missing entry and paste its new path. Peruse verifies that the contents match before moving your history. A rescan can find an identical file in a tracked folder or beside the original. Separate copies stay separate while both exist.
+
+An edit in place keeps existing history. When a file at the same path changes and Peruse cannot find the original, it treats the change as an edit. If the document’s structure changes, old positions may point to different text. A forgotten path is excluded from automatic imports until you open or add that file explicitly. Forgetting or untracking never deletes book files.
 
 Turning past the final page marks a book finished. Choose the next volume in series order if available, return to the shelf, stay on the last page, or start again. Reading time excludes menus and pauses after three minutes without input, except while automatic scrolling is on.
 
@@ -75,9 +101,15 @@ Turning past the final page marks a book finished. Choose the next volume in ser
 
 **s** or **z** hides the footer. **c** cycles Terminal, Dusk, Paper and Midnight. **+** and **−** set column width, and **2** enables two columns when at least 100 cells are available. **m** shows time remaining based on your selected pace. **A** toggles automatic line scrolling.
 
-Press **,** to change these defaults, paragraph spacing, justification, illustrations, mouse capture or pace. Use the arrows and **Esc**. A single restore option brings the defaults back. For one session, try `peruse --quiet --no-mouse --width 60`.
+Press **,** to preview these settings on the page and adjust paragraph spacing, justification, illustrations, mouse capture or pace. The time estimate can cover a book or the current chapter. The pace counts roughly two Han or kana characters per word. Use the arrow keys to make changes and **Esc** to return. **Restore defaults** asks before resetting. For one session, try `peruse --quiet --no-mouse --width 60`.
 
 Set `NO_COLOR=1` for monochrome output. Set `PERUSE_GRAPHICS` to `kitty`, `iterm`, `ansi` or `mono` to override detection. Peruse prefers character graphics under tmux and screen. Detailed scans are hard to read as character art. Use a graphics terminal or local OCR for those pages.
+
+Peruse uses the terminal’s palette on displays with 16 or fewer colors. Font coverage, right-to-left shaping and some emoji widths depend on the terminal. Search, selections and exported quotations use the text’s logical order.
+
+## Compressed text and ebooks
+
+The built-in loaders accept `.kepub`, `.kepub.epub`, `.fbz` and `.fb2.zip`. For a single HTML or text document in a ZIP file, use `.htmlz`, `.html.zip`, `.txtz` or `.txt.zip`. The archive can include relative images and `metadata.opf`. Files ending in `.txt`, `.md` or `.html` can also be compressed with gzip, bzip2 or xz.
 
 ## Optional tools
 
