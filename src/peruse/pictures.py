@@ -6,7 +6,7 @@ import base64
 import io
 import os
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 
 from PIL import Image, ImageOps
 
@@ -98,14 +98,15 @@ class Viewer:
         self.book = book
         self.key = self.view = None
         self.image: Image.Image | None = None
-        self.preview = lru_cache(maxsize=24)(self._preview)
+        self.preview = lru_cache(maxsize=24)(partial(self._preview, book.image))
 
-    def _preview(self, key: str, w: int, h: int, mono: bool) -> tuple[int, list[str]]:
+    @staticmethod
+    def _preview(fetch, key: str, w: int, h: int, mono: bool) -> tuple[int, list[str]]:
         """Bound cache memory by retaining only cell art, never the decoded original."""
-        if not self.book.image:
+        if not fetch:
             return 0, []
         try:
-            image = self.book.image(key)
+            image = fetch(key)
             image = image.convert("RGBA")
             image.thumbnail((w, h * 2), Image.Resampling.LANCZOS)
             canvas = Image.new("RGB", (image.width, image.height + image.height % 2), "white")
@@ -126,7 +127,12 @@ class Viewer:
     def draw(self, out: Screen, picture: Picture):
         method = protocol()
         w, h = max(1, out.w - 2), max(1, out.h - 2)
-        key = picture.index, picture.key, min(3600, max(1400, w * 12))
+        # Character art needs only two vertical samples per cell. Re-render
+        # more detail for deep zoom or when using a pixel graphics protocol.
+        target = (
+            max(384, int(w * picture.zoom * 2)) if method in {"ansi", "mono"} else max(1400, w * 12)
+        )
+        key = picture.index, picture.key, min(3600, target) if not picture.key else 0
         if self.key != key:
             if picture.key and self.book.image:
                 image = self.book.image(picture.key)
@@ -147,10 +153,13 @@ class Viewer:
             assert self.image is not None
             image = self.image
             scale = min(w / image.width, 2 * h / image.height) * picture.zoom
-            cw, ch = min(image.width, int(w / scale)), min(image.height, int(2 * h / scale))
+            cw, ch = (
+                max(1, min(image.width, int(w / scale))),
+                max(1, min(image.height, int(2 * h / scale))),
+            )
             left = int((image.width - cw) * picture.x)
             top = int((image.height - ch) * picture.y)
-            crop = image.crop((left, top, left + max(1, cw), top + max(1, ch)))
+            crop = image.crop((left, top, left + cw, top + ch))
             width = min(w, max(1, round(cw * scale)))
             height = min(h, max(1, round(ch * scale / 2)))
             self.x, self.y, self.width = (out.w - width) // 2, (out.h - height - 1) // 2, width

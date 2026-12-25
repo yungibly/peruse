@@ -175,3 +175,23 @@ def test_late_search_and_illustration_captions():
     assert hits.nearest(Position(0, 0, 3000 * 7)) == 3000
     assert hits[-1].pos.offset == 3099 * 7
     assert find(book, "square", False, threading.Event())[0].pos == Position(0, 1, 2)
+
+
+def test_small_character_art_scans_and_zoom(monkeypatch):
+    monkeypatch.setenv("PERUSE_GRAPHICS", "ansi")
+    widths = []
+
+    def page(index, width):
+        widths.append(width)
+        return Image.new("RGB", (1, 1), "red")
+
+    book = Book(Metadata("Test"), [Section("s", [])], page=page)
+    viewer = Viewer(book)
+    picture = Picture(0)
+    viewer.draw(Screen(100, 35), picture)
+    assert widths[0] <= 400
+    picture.x = picture.y = 1
+    picture.zoom = 8
+    viewer.draw(Screen(100, 35), picture)
+    assert widths[-1] > widths[0]
+    assert "255;0;0" in viewer.rows[0]

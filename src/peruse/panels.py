@@ -137,13 +137,18 @@ class Panel:
 
     def draw(self, out: Screen):
         width = min(78, out.w - (6 if out.w >= 60 else 2))
+        if self.tag == "welcome":
+            width = min(width, 52)
         left = (out.w - width) // 2
         top = 2 if out.h >= 24 else 1 if out.h >= 13 else 0
         bottom = out.h - 2 if out.h >= 16 else out.h - 1
         options = self.options()
+        if self.tag == "welcome":
+            top = max(0, (out.h - 10) // 2)
+            bottom = min(bottom, top + len(options) * 3 + 3)
         y = top
         right = self.subtitle
-        if not right and not self.prompt and not self.body and options:
+        if not right and not self.prompt and not self.body and options and self.tag != "welcome":
             right = f"{min(len(options), self.index + 1)} / {len(options)}"
         if cells(right) > width // 2:
             right = cut(clean(right), width // 2, "…")
@@ -175,7 +180,7 @@ class Panel:
                 out.put(bottom, left + width - len(indicator), indicator, "muted")
         elif options:
             detail = self.tag != "search" and out.h >= 15 and any(e.detail for e in options)
-            stride = 2 if detail else 1
+            stride = 3 if detail and self.tag == "welcome" else 2 if detail else 1
             self.page_size = max(1, (bottom - y) // stride)
             self.limit = len(options) - 1
             self.move(0)

@@ -105,6 +105,8 @@ class Shelf:
         title = self.collection or ("Library" if self.filter == "all" else self.filter.capitalize())
         p.title = f"{title}   {len(items)}" if items else title
         p.subtitle = "Scanning…" if self.pending else self.order.capitalize()
+        if self.query and not p.field:
+            p.subtitle = f"“{self.query}”"
         if p.field is not None:
             p.footer = [("Enter", "read"), ("Tab", "keep results"), ("Esc", "clear")]
         else:
@@ -120,11 +122,40 @@ class Shelf:
             p.message = "Looking for books…"
         elif self.query or self.collection or self.filter != "all":
             p.message = "No books match. Press Esc to reset."
-        elif not items:
-            p.title = "Peruse"
-            p.subtitle = ""
-            p.message = "Your library is empty.\n\nOpen a book or add a folder to get started.\nPeruse remembers your place when you come back."
-            p.footer = [("Enter", "browse"), ("d", "sample"), ("?", "help"), ("q", "quit")]
+        elif not items and p.field is None:
+            self.welcome()
+
+    def welcome(self):
+        actions = [
+            Choice(
+                "Open a book or folder", "o", "Press a inside a folder to add all its books.", "o"
+            ),
+            Choice("Read The Night Ferry", "d", "A short story included with Peruse.", "d"),
+        ]
+        if self.errors:
+            actions.append(Choice("View import report", "E", right="E"))
+
+        def run(key):
+            if key:
+                self.app.key(key)
+
+        p = Panel(
+            "Peruse",
+            "welcome",
+            run,
+            actions,
+            footer=[("Enter", "open"), ("↑ ↓", "choose"), ("q", "quit")],
+        )
+        p.actions = {
+            "o": self.browse,
+            "a": self.browse,
+            "d": lambda: self.app.open(DEMO),
+            ",": self.app.settings,
+            "E": self.report,
+            "r": self.scan,
+            "R": self.folders,
+        }
+        self.app.present(p, root=True)
 
     def continue_reading(self):
         item = self.db.recent()
@@ -215,7 +246,7 @@ class Shelf:
             else:
                 self.app.open(path)
 
-        self.app.prompt("Open path", go, str(self.folder) + "/")
+        self.app.prompt("Open path", go, str(self.folder) + "/", verb="open")
 
     def add(self):
         if self.app.panel.tag != "files":
@@ -258,6 +289,8 @@ class Shelf:
                 p = self.app.panel
                 if p and p.tag == "shelf":
                     self.refresh(getattr(p.current(), "id", None))
+                elif p and p.tag == "welcome":
+                    self.show()
 
         self.app.run_task(work())
 

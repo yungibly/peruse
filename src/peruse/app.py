@@ -189,7 +189,9 @@ class App:
         self.panel = old.parent
         if self.panel is None and self.reader is None:
             self.shelf.show()
-        if self.panel and self.panel.tag == "shelf":
+        if self.panel and self.panel.tag == "welcome" and self.db.items():
+            self.shelf.show()
+        elif self.panel and self.panel.tag == "shelf":
             self.shelf.refresh(getattr(self.panel.current(), "id", None))
 
     def message(self, title, body):
@@ -218,7 +220,7 @@ class App:
         panel.message = title
         self.present(panel)
 
-    def prompt(self, title, callback, value="", placeholder="", body=""):
+    def prompt(self, title, callback, value="", placeholder="", body="", verb="save"):
         def submit(text):
             self.dismiss()
             callback(text)
@@ -232,7 +234,7 @@ class App:
                 prompt=True,
                 body=body,
                 placeholder=placeholder,
-                footer=[("Enter", "save"), ("Esc", "cancel")],
+                footer=[("Enter", verb), ("Esc", "cancel")],
             )
         )
 
@@ -413,7 +415,7 @@ class App:
                 elif tag == "shelf":
                     self.shelf.refresh()
                 return
-        if key == "q" and tag == "shelf":
+        if key == "q" and tag in {"shelf", "welcome"}:
             self.running = False
         elif (
             key == "escape"
@@ -427,7 +429,7 @@ class App:
             self.dismiss()
         elif key in p.actions:
             p.actions[key]()
-        elif key in {"?", ":", "f1"} and tag in {"shelf", "files"}:
+        elif key in {"?", ":", "f1"} and tag in {"shelf", "files", "welcome"}:
             self.help(tag)
         elif key in {"down", "j", "c-n"}:
             p.move(1)
@@ -446,7 +448,7 @@ class App:
                 p.choose(p.current())
             elif p.body:
                 self.dismiss()
-        elif key == "/" and tag not in {"message", "footnote", "confirm", "settings"}:
+        elif key == "/" and tag not in {"message", "footnote", "confirm", "settings", "welcome"}:
             p.field = Field(self.shelf.query if tag == "shelf" else "")
             p.index = 0
             if tag == "shelf":

@@ -259,3 +259,13 @@ async def test_picture_key_ignores_other_links(app, tmp_path):
     assert len(app.reader.links) == 2
     keys(app, "p")
     assert app.panel is None and app.reader.picture
+
+
+async def test_first_run_from_empty_library(app, tmp_path):
+    app.start()
+    assert "Read The Night Ferry" in app.draw(78, 24).text()
+    assert "add folder" in keys(app, "enter")
+    keys(app, "escape", "down", "enter")
+    await settle(app)
+    assert app.reader.book.meta.title == "The Night Ferry"
+    assert "Library" in keys(app, "tab")

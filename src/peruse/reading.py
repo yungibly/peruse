@@ -121,7 +121,10 @@ class Reading:
 
     @property
     def chapter(self) -> str:
-        return self.toc[self.chapter_at(self.pos)].title or self.book.meta.title
+        title = self.toc[self.chapter_at(self.pos)].title or self.book.meta.title
+        if self.book.page and regex.fullmatch(r"Page \d+", title):
+            return self.book.sections[self.pos.section].title
+        return title
 
     def _auto_page(self):
         if self.book.page and not self.picture:
@@ -277,7 +280,8 @@ class Reading:
 
     def estimate(self) -> str:
         if self.book.page:
-            return f"{len(self.book.sections) - self.pos.section} pages left"
+            count = len(self.book.sections) - self.pos.section
+            return f"{count} {'page' if count == 1 else 'pages'} left"
         if not hasattr(self, "_words"):
             self._words = sum(len(b.text.split()) for s in self.book.sections for b in s.blocks)
         minutes = max(

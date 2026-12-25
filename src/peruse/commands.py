@@ -37,6 +37,15 @@ DISPLAY = {
 
 
 def commands(context: str) -> list[Command]:
+    if context == "welcome":
+        return [
+            Command("o", "Open a book or folder"),
+            Command("d", "Read the sample story"),
+            Command("R", "Manage tracked folders"),
+            Command("r", "Refresh folders"),
+            Command(",", "Reading preferences"),
+            Command("q", "Quit"),
+        ]
     if context == "shelf":
         return [
             Command("enter", "Read selected book"),

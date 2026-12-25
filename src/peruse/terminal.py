@@ -76,6 +76,10 @@ class Terminal:
 
     def dispatch(self, press):
         key = press.key
+        if self.screen and (self.screen.w < 20 or self.screen.h < 6):
+            if key in {"q", Keys.ControlC, Keys.ControlQ}:
+                self.app.running = False
+            return
         if key == Keys.Vt100MouseEvent:
             if self.screen and self.mouse and (m := MOUSE.fullmatch(press.data)):
                 button, x, y = map(int, m.groups())

@@ -128,7 +128,7 @@ class ReadTools:
                 self.app.say(f"Use a valid {noun.lower()} number or percentage")
 
         count = len(r.book.sections) if r.book.page else len(r.toc)
-        self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%")
+        self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
 
     def search(self):
         p = Panel(
@@ -442,7 +442,9 @@ class ReadTools:
         if initial.strip() and len(initial.split()) == 1:
             query(initial)
         else:
-            self.app.prompt("Dictionary", query, initial, placeholder="Look up a word")
+            self.app.prompt(
+                "Dictionary", query, initial, placeholder="Look up a word", verb="look up"
+            )
 
     def background(self, title, work):
         self.app.message(title, "Working…")

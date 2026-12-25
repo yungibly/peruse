@@ -429,7 +429,11 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                         pix = p.get_pixmap(
                             matrix=mupdf.Matrix(scale, scale), colorspace=mupdf.csRGB, clip=area
                         )
-                        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
+                        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
+                        # The viewer caches the current decoded page. Release
+                        # MuPDF's additional cached rasters as we turn pages.
+                        mupdf.TOOLS.store_shrink(100)
+                        return image
                     except Exception as exc:
                         raise BookError(f"Cannot display page {index + 1}.") from exc
 
