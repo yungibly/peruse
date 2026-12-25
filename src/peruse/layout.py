@@ -111,6 +111,28 @@ class Row:
         return self.pos.offset + len(self.text)
 
 
+def _prose(text: str, width: int) -> Iterator[tuple[int, int]]:
+    """Carry one word over when the last line would be a very short word."""
+    rows = _wrap(text, width, False)
+    previous = next(rows, None)
+    if previous is None:
+        return
+    for start, end in rows:
+        a, b = previous
+        if (
+            end == len(text)
+            and width >= 24
+            and end - start <= width // 4
+            and " " not in text[start:]
+        ):
+            word = text.rfind(" ", a, a + len(text[a:b].rstrip(" "))) + 1
+            if word > a and cells(text[word:]) <= width // 2:
+                b, start = word - 1, word
+        yield a, b
+        previous = start, end
+    yield previous
+
+
 def wrap(block: Block, section: int, index: int, width: int) -> Iterator[Row]:
     kind = block.kind
     prefix = {"quote": "│  ", "pre": "  ", "verse": "  ", "image": "◇  "}.get(kind, "")
@@ -122,10 +144,31 @@ def wrap(block: Block, section: int, index: int, width: int) -> Iterator[Row]:
     if kind == "image" and not block.text.strip():
         yield Row(Position(section, index), "Illustration", prefix)
         return
+    text = block.text
     start = 0
-    for logical in block.text.split("\n"):
+    if kind.startswith("h") or kind in {"caption", "verse"}:
+        # Many EPUBs use decorative <br> tags at the edges of headings.
+        # Layout supplies the margin. Keep offsets in the original text.
+        start = len(text) - len(text.lstrip("\n"))
+        text = text[start:].rstrip("\n")
+    measure = max(2, width - cells(prefix))
+    for logical in text.split("\n"):
         line = clean(logical)
-        for a, b in _wrap(line, max(2, width - cells(prefix)), kind == "pre"):
+        if kind == "verse" and width >= 12 and cells(line) > measure:
+            # A continuation is not a new line of the poem.
+            first = next(_prose(line, measure), None)
+            if first:
+                a, b = first
+                yield Row(Position(section, index, start + a), line[a:b].rstrip(" "), prefix)
+                for a, end in _prose(line[b:], measure - 3):
+                    value = line[b + a : b + end].rstrip(" ")
+                    yield Row(Position(section, index, start + b + a), value, prefix + "   ")
+            start += len(logical) + 1
+            continue
+        lines = (
+            _prose(line, measure) if kind in {"p", "quote"} else _wrap(line, measure, kind == "pre")
+        )
+        for a, b in lines:
             value = line[a:b] if kind == "pre" else line[a:b].rstrip(" \t")
             if value or not line or kind == "pre":
                 yield Row(Position(section, index, start + a), value, prefix)
@@ -183,10 +226,12 @@ class Layout:
         if before.section != after.section:
             return 1 if self.compact or self.book.page else 2
         first, second = self.block(before).kind, self.block(after).kind
-        if first == second and first in {"verse", "list", "pre"}:
+        if first == second == "verse":
+            return int("\n" in self.block(before).text)
+        if first == second and first in {"list", "pre", "caption"}:
             return 0
         if second.startswith("h"):
-            return 1 if self.compact else 2
+            return 1 if self.compact or first.startswith("h") else 2
         return int(not self.compact or first.startswith("h"))
 
     def _walk(self, pos: Position, direction: int) -> Iterator[Row | None]:
@@ -245,6 +290,8 @@ class Layout:
                 continue
             if self.scan(row.pos):
                 return result or row.pos
+            if self.book.backmatter and row.pos < self.book.backmatter < pos and result is not None:
+                break
             space -= 1
             if thumbnails and not row.pos.offset and self.block(row.pos).image:
                 space -= thumbnails
@@ -253,33 +300,69 @@ class Layout:
             result = row.pos
         return result or pos
 
-    def end(self, height: int, thumbnails: int = 0) -> Position:
-        final = self.clamp(Position(len(self.book.sections), 1 << 30, 1 << 30))
-        return self.backfill(final, height, thumbnails, include=True)
+    def end(self, height: int, thumbnails: int = 0, *, include_backmatter=False) -> Position:
+        if self.book.backmatter and not include_backmatter:
+            start = self.backfill(self.book.backmatter, height, thumbnails)
+        else:
+            final = self.clamp(Position(len(self.book.sections), 1 << 30, 1 << 30))
+            start = self.backfill(final, height, thumbnails, include=True)
+        return max(start, self.book.start or Position())
 
-    def _soft_break(self, rows, following):
-        # Avoid leaving a heading at the bottom, even when its paragraph's
-        # first line also needs to move. Always make at least one line of progress.
+    def _soft_break(self, rows: list[Row | None], following: Row) -> int | None:
+        """Keep a heading with its text and avoid single lines over a page turn."""
+
+        def first(index: int) -> int:
+            pos = rows[index].pos
+            while index > 0 and (prev := rows[index - 1]) is not None:
+                if (prev.pos.section, prev.pos.block) != (pos.section, pos.block):
+                    break
+                index -= 1
+            return index
+
         i = len(rows) - 1
         while i > 0 and rows[i] is None:
             i -= 1
         last = rows[i]
-        if i <= 0 or not last or last.pos.offset or self.block(last.pos).image:
+        if i <= 0 or not last or self.block(last.pos).image:
             return None
-        if self.block(last.pos).kind.startswith("h"):
-            return i
-        if (last.pos.section, last.pos.block) != (following.pos.section, following.pos.block):
+        kind = self.block(last.pos).kind
+        cut = first(i)
+        if not cut:
             return None
-        j = i - 1
-        while j > 0 and rows[j] is None:
-            j -= 1
-        if j > 0 and rows[j] and self.block(rows[j].pos).kind.startswith("h"):
-            return j
-        return i
+        if not kind.startswith("h"):
+            if (last.pos.section, last.pos.block) != (following.pos.section, following.pos.block):
+                if kind != "caption" or self.block(following.pos).kind != "caption":
+                    return None
+            elif i > cut:
+                lines = self._lines(last.pos)
+                short_stanza = kind == "verse" and len(lines) <= len(rows) // 2
+                if not short_stanza:
+                    if following.pos != lines[-1].pos or kind not in {"p", "quote", "verse"}:
+                        return None
+                    if i - cut >= 2:
+                        return i  # Leave at least two lines on each page.
+        # If the next page starts with this paragraph, move its heading too.
+        while cut > 0:
+            j = cut - 1
+            while j >= 0 and rows[j] is None:
+                j -= 1
+            if j < 0 or not self.block(rows[j].pos).kind.startswith("h"):
+                break
+            cut = first(j)
+        return cut or None
 
-    def page(self, pos: Position, height: int, thumbnails: int = 0) -> Leaf:
+    def page(
+        self, pos: Position, height: int, thumbnails: int = 0, *, stop: Position | None = None
+    ) -> Leaf:
         rows: list[Row | None] = []
+        # A jump can land in the middle of a wrapped line. The preceding
+        # page ends before that line but must return to the exact jump target.
+        boundary = self.move(stop, 0) if stop is not None else None
         for row in self._walk(pos, 1):
+            if row and boundary is not None and row.pos >= boundary:
+                return Leaf(rows, stop)
+            if row and self.book.backmatter and pos < self.book.backmatter <= row.pos:
+                return Leaf(rows, None)
             if len(rows) >= height:
                 if row is None:
                     continue

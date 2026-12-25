@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from zipfile import ZipFile
 
 from lxml import etree
 
-from ..model import Book, BookError, Entry, Metadata
+from ..model import Book, BookError, Entry, Metadata, Position
 from .ebook_io import (
     MAX_IMAGE,
     MAX_TEXT,
@@ -21,10 +22,12 @@ from .ebook_io import (
     resolve,
     xml,
 )
-from .ebook_markup import Flow
+from .ebook_markup import Flow, heading_title
 
 _XHTML = {"application/xhtml+xml", "text/html", "application/x-dtbook+xml", "image/svg+xml"}
 _NCX = "application/x-dtbncx+xml"
+_PART = re.compile(r"^(?:(?:book|part|volume)\s+\w+|(?:first |second )?epilogue)\b", re.IGNORECASE)
+_CHAPTER = re.compile(r"^chapter\s+\w+", re.IGNORECASE)
 
 
 def _package(archive: ZipFile) -> tuple[str, etree._Element]:
@@ -124,9 +127,10 @@ class _Link:
     depth: int
 
 
-def _navigation(archive: ZipFile, item: _Item) -> list[_Link]:
+def _navigation(archive: ZipFile, item: _Item) -> tuple[list[_Link], str]:
     data = member(archive, item.path, 8 * 1024 * 1024)
     links = []
+    start = ""
     if item.media == _NCX or item.path.lower().endswith(".ncx"):
         for point in xml(data).iter("navPoint"):
             target = point.find("content")
@@ -140,6 +144,13 @@ def _navigation(archive: ZipFile, item: _Item) -> list[_Link]:
     else:
         root = html(decode(data, markup=True))
         menus = root.findall(".//nav")
+        for menu in menus:
+            if "landmarks" not in menu.get("epub:type", "").split():
+                continue
+            for anchor in menu.iter("a"):
+                if "bodymatter" in anchor.get("epub:type", "").split() and anchor.get("href"):
+                    start = resolve(item.path, anchor.get("href"))
+                    break
         toc = next(
             (
                 nav
@@ -151,29 +162,39 @@ def _navigation(archive: ZipFile, item: _Item) -> list[_Link]:
             None,
         )
         if toc is None:
-            toc = menus[0] if menus else root
+            # A landmarks or print page list alone is not a table of contents.
+            toc = next((menu for menu in menus if not menu.get("epub:type")), None)
+            if toc is None:
+                if menus:
+                    return [], start
+                toc = root
         for anchor in toc.iter("a"):
             label = content(anchor) or compact(anchor.get("title", ""))
             href = resolve(item.path, anchor.get("href", ""))
             if label and href:
                 depth = max(0, sum(1 for _ in anchor.iterancestors("li")) - 1)
                 links.append(_Link(label, href, depth))
-    return links
+    return links, start
 
 
-def _toc(archive: ZipFile, manifest: dict[str, _Item], spine: etree._Element) -> list[_Link]:
+def _toc(
+    archive: ZipFile, manifest: dict[str, _Item], spine: etree._Element
+) -> tuple[list[_Link], str]:
     candidates = [item for item in manifest.values() if "nav" in item.properties]
     if preferred := manifest.get(spine.get("toc", "")):
         candidates.append(preferred)
     candidates.extend(item for item in manifest.values() if item.media == _NCX)
+    start = ""
     for item in candidates:
         try:
-            if links := _navigation(archive, item):
-                return links
+            links, landmark = _navigation(archive, item)
+            start = start or landmark
+            if links:
+                return links, start
         except (BookError, etree.LxmlError, UnicodeError):
             # An optional damaged index mustn't prevent use of chapter headings.
             continue
-    return []
+    return [], start
 
 
 def _encrypted(archive: ZipFile) -> set[str]:
@@ -182,6 +203,24 @@ def _encrypted(archive: ZipFile) -> set[str]:
         return set()
     root = xml(member(archive, path, 2 * 1024 * 1024))
     return {resolve("", node.get("URI", "")) for node in root.iter("CipherReference")}
+
+
+def _group_parts(entries: list[Entry]) -> list[Entry]:
+    """Recover a missing level in flat indexes where chapter numbers restart."""
+    if any(entry.depth for entry in entries):
+        return entries
+    chapters = [e.title.casefold() for e in entries if _CHAPTER.match(e.title)]
+    if len(chapters) == len(set(chapters)):
+        return entries
+    inside = False
+    grouped = []
+    for entry in entries:
+        if inside and _CHAPTER.match(entry.title):
+            entry = Entry(entry.title, entry.pos, 1)
+        else:
+            inside = bool(_PART.match(entry.title))
+        grouped.append(entry)
+    return grouped
 
 
 def _load(archive: ZipFile, fallback: str) -> Book:
@@ -196,7 +235,7 @@ def _load(archive: ZipFile, fallback: str) -> Book:
     spine = package.find("spine")
     if spine is None:
         raise BookError("This EPUB has no reading order. Try another copy.")
-    nav = _toc(archive, manifest, spine)
+    nav, landmark = _toc(archive, manifest, spine)
     labels: dict[str, str] = {}
     for link in nav:
         labels.setdefault(link.target.partition("#")[0], link.label)
@@ -232,13 +271,33 @@ def _load(archive: ZipFile, fallback: str) -> Book:
             root = etree.Element("img", src="/" + item.path, alt=labels.get(item.path, ""))
         flow.add(root, item.path, labels.get(item.path, ""))
     book = flow.finish()
+    # EPUB 3 reading landmarks supersede the older OPF guide. A broken
+    # fragment must never quietly redirect the reader to an arbitrary file.
+    starts = [landmark]
+    starts.extend(
+        resolve(opf, ref.get("href"))
+        for ref in package.findall("guide/reference")
+        if ref.get("type") == "text" and ref.get("href")
+    )
+    for target in starts:
+        if (
+            target
+            and (pos := book.targets.get(target)) is not None
+            and (book.backmatter is None or pos < book.backmatter)
+        ):
+            book.start = pos if pos != Position() else None
+            break
     entries = []
     for link in nav:
         pos = book.targets.get(link.target) or book.targets.get(link.target.partition("#")[0])
         if pos is not None:
-            entries.append(Entry(link.label, pos, link.depth))
+            label = link.label
+            block = book.sections[pos.section].blocks[pos.block]
+            if block.kind.startswith("h") and compact(block.text) == label:
+                label = heading_title(block)
+            entries.append(Entry(label, pos, link.depth))
     if entries:
-        book.toc = entries
+        book.toc = _group_parts(entries)
     book.image = image_loader(lambda key: member(archive, key, MAX_IMAGE))
     book.close = archive.close
     return book

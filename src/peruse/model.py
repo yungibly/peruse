@@ -32,7 +32,7 @@ class Span:
 @dataclass(slots=True)
 class Block:
     text: str
-    kind: str = "p"  # p, h1..h6, quote, pre, list, image, rule, verse
+    kind: str = "p"  # p, h1..h6, quote, pre, list, image, caption, rule, verse
     spans: list[Span] = field(default_factory=list)
     image: str = ""  # key for Book.image, text holds the alternative text
 
@@ -72,3 +72,5 @@ class Book:
     image: Callable[[str], Image] | None = None
     page: Callable[[int, int], Image] | None = None  # section index, desired pixel width
     close: Callable[[], None] | None = None
+    start: Position | None = None  # first page of the text, after front matter
+    backmatter: Position | None = None  # first block of an identified license

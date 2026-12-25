@@ -28,6 +28,7 @@ _INLINE = {
     "del": "strike",
     "strike": "strike",
     "sup": "superscript",
+    "sub": "subscript",
 }
 _BREAKS = {
     "body",
@@ -86,6 +87,55 @@ _NOTE_REF = {"noteref", "doc-noteref", "footnote-ref", "fnanchor"}
 _NOTE_ID = re.compile(r"#(?:fn|ftn|note|footnote|endnote)[-_:]?\d", re.IGNORECASE)
 _PRINT_MARK = re.compile(r"^(\*{1,3}(?:\(\d+\))?|[†‡]|\[\d+\])\s+")
 _BACKLINK = re.compile(r"(?:\s*[↩↵↑⤴]\ufe0f?\ufe0e?)+\s*$")
+_FIRST = re.compile(
+    r"^(?:prologue\b|(?:chapter|book|part|act|canto)\s+(?:i|1|one|first)\b)", re.IGNORECASE
+)
+
+
+def heading_title(block: Block) -> str:
+    """Omit the illustration credit from a heading's navigation label only."""
+    text = block.text
+    for span in reversed(block.spans):
+        if span.style == "caption":
+            text = text[: span.start] + text[span.end :]
+    return compact(text) or compact(block.text)
+
+
+def _gutenberg(book: Book) -> None:
+    """Recognize the publisher's explicit wrappers without discarding any text."""
+
+    def marker(name: str, prefix: str) -> Position | None:
+        for key, pos in book.targets.items():
+            if key.endswith("#" + name) and not pos.offset:
+                block = book.sections[pos.section].blocks[pos.block]
+                if block.text.casefold().startswith(prefix):
+                    return pos
+        return None
+
+    header = marker("pg-header", "the project gutenberg ebook of ")
+    if header is None:
+        return
+    end = marker("pg-footer", "*** end of the project gutenberg ebook ")
+    if end and end > header:
+        book.backmatter = end
+    if book.start:
+        return
+    for entry in book.toc:
+        pos = entry.pos
+        if pos <= header or book.backmatter and pos >= book.backmatter:
+            continue
+        blocks = book.sections[pos.section].blocks
+        if not blocks[pos.block].kind.startswith("h"):
+            continue
+        # A standalone poem may have the same heading on its title page.
+        verse = (
+            entry.title.casefold().rstrip(".:") == book.meta.title.casefold().rstrip(".:")
+            and pos.block + 1 < len(blocks)
+            and blocks[pos.block + 1].kind == "verse"
+        )
+        if verse or _FIRST.match(entry.title):
+            book.start = pos
+            break
 
 
 def _number(value: str, fallback: int) -> int:
@@ -111,6 +161,7 @@ class _Blocks:
         self.notes: dict[str, str] = {}
         self.references: set[str] = set()
         self.headings: list[Entry] = []
+        self.start: Position | None = None
         self._slugs: dict[str, int] = {}
         self._parts: list[str] = []
         self._spans: list[Span] = []
@@ -169,7 +220,7 @@ class _Blocks:
             pos = Position(self.index, len(self.blocks))
             self.blocks.append(Block(text, self._kind, self._spans))
             if self._kind in _HEADINGS:
-                label = compact(text)
+                label = heading_title(self.blocks[-1])
                 self.headings.append(Entry(label, pos, int(self._kind[1]) - 1))
                 # Common Markdown renderers slugify headings and number duplicates.
                 slug = re.sub(r"[^\w -]", "", label.lower()).replace(" ", "-")
@@ -277,10 +328,13 @@ class _Blocks:
             return
         boundary = (tag in _BREAKS or note) and self._kind != "pre"
         previous_kind = self._kind
+        caption = tag == "figcaption" or "caption" in roles
         if boundary:
             self._flush()
             if tag in _HEADINGS or tag in {"pre", "verse"}:
                 self._kind = tag
+            elif caption:
+                self._kind = "caption"
             elif tag == "blockquote":
                 self._kind = "quote"
             elif tag == "table":
@@ -305,6 +359,8 @@ class _Blocks:
             offset = self._length + int(bool(self._space and self._length))
             self.targets[key] = Position(self.index, start, offset)
         style_depth = len(self._styles)
+        if caption and not boundary and self._kind in _HEADINGS:
+            self._styles.append(("caption", ""))
         if tag in _INLINE:
             self._styles.append((_INLINE[tag], ""))
         if css := node.get("style"):
@@ -338,6 +394,12 @@ class _Blocks:
             self._in_cell = in_cell
         if boundary:
             self._flush()
+            if (
+                "bodymatter" in node.get("epub:type", "").split()
+                and start < len(self.blocks)
+                and (self.start is None or start < self.start.block)
+            ):
+                self.start = Position(self.index, start)
             if note and (text := _note_text(self.blocks[start:])):
                 if anchor:
                     self.notes[key] = text
@@ -384,6 +446,7 @@ class Flow:
         fallback = f"Section {index + 1}" if source else self.book.meta.title
         label = title or heading or content(root.find("head/title")) or fallback
         self.sections.append(Section(label, result.blocks))
+        self.book.start = self.book.start or result.start
         self.book.targets.update(result.targets)
         self.book.notes.update(result.notes)
         self._references.update(result.references)
@@ -392,6 +455,9 @@ class Flow:
     def finish(self) -> Book:
         if not self.sections:
             raise BookError("This document contains no readable text or images.")
+        _gutenberg(self.book)
+        if self.book.start == Position():
+            self.book.start = None  # No front matter to navigate.
         for key in self._references - self.book.notes.keys():
             pos = self.book.targets.get(key)
             if not pos:
