@@ -29,6 +29,7 @@ Some illustrated editions include the captions but omit the plates. When Peruse 
 | **u** or **Ctrl+O** / **U** | Go back or forward through jumps |
 | **Enter** or **f** | Follow a visible link, inspect a footnote or open a figure. A list appears when several are visible |
 | **p** | View the original page or choose an illustration |
+| **P** | Browse pages or illustrations |
 | **O** | Recognize text on the current scan or open picture with Tesseract |
 | **i** | Metadata, file location, shelves and reading time |
 | **r** | Reload the file at the current location |
@@ -62,13 +63,28 @@ Plain search ignores case, Latin accents, discretionary hyphens and differences 
 
 ### Page view and pictures
 
-Use **+** and **−** to zoom, **w** to fit the width across page turns, and **0** to fit the whole page. Arrow keys or **h j k l** pan while zoomed. **Space** and **Backspace** turn full pages. At fit size, **←** and **→** also turn full pages. **Esc** first resets zoom. At fit size it closes a picture, returns to available text, or opens the library for an image-only page. **p** returns directly to text when available. Try **O** to recognize text on scans.
+In a terminal with graphics, a new PDF opens on the printed page. In a text terminal it opens on reflowed text when available. **p** switches between the two. The choice, magnification, vertical and horizontal position and night view travel with each book. Marking a book unread resets its view. A search takes you into the text layer. **u** restores the original page and zoom.
 
-Inline illustrations default to Auto. A compatible graphics terminal can display pictures alongside the prose. In other terminals, captions keep the page clear. Use **p** to inspect an illustration, or choose On in the preferences to see previews made of terminal characters.
+| On a page | Action |
+| --- | --- |
+| **w**, **0** | Fit to width, fit the whole page |
+| **Space**, **Backspace** | Move down or up one screen with a little overlap. At the edge, continue to the adjacent page |
+| **PgDn**, **PgUp** | Turn a whole page at any zoom |
+| **+**, **−** | Zoom in or out |
+| **Arrow keys**, **h j k l** | Pan when enlarged. At fit size, turn pages |
+| **D** | Switch between light and dark paper |
+| **s** | Hide or show the footer |
+| **O** | Recognize scanned text with local Tesseract |
+
+With a mouse, drag the paper to pan. Scroll to move vertically and hold **Ctrl** while scrolling to zoom around a point if your terminal forwards those events. Click an internal PDF link or press **Enter** to follow a visible link. External web links ask before opening a browser. **Esc** resets zoom first, then closes an illustration, returns to available text or opens the library for an image-only page.
+
+Press **P** to see thumbnails. Arrows move between them, **PgDn** and **PgUp** move a screenful, and typing a number selects it directly. **Enter** opens the selected page. **Esc** cancels. A diamond marks a bookmarked page. Text terminals show excerpts for pages with a text layer.
+
+Inline illustrations default to Auto. A compatible graphics terminal displays pictures alongside the prose. Other terminals show captions. Choose On in preferences for previews made of terminal characters. **p** inspects an illustration on the current page. **P** opens the book’s illustrations in reading order. Choose one with **Enter**, then use **←** and **→** to browse, **Esc** to return to your place or **Enter** again to read at the illustration.
 
 Open a footnote with **Enter** or click its reference. Use **↑ ↓** to read long notes and **Esc** to close. External web links ask before opening a browser.
 
-PDF reading order, repeated headers, columns and notes are inferred from the text layer. Switch to the original page for unusual layouts, formulas, diagrams and scans. A scanned cover automatically gives way to reflowed text on the next readable page. An explicitly selected page view stays on until you change it. Office and slide files are read as text, tables, images and notes. Their original page designs are not reproduced. Some math is simplified to Unicode or kept as source. Static SVG support excludes scripts and external references in embedded diagrams.
+PDF reading order, repeated headers, columns and notes are inferred from the text layer. Try the original page for unusual layouts, formulas, diagrams and scans. In text view, a scanned cover gives way to reflowed text on the next readable page. Office and slide files are read as text, tables, images and notes. Their original page designs are not reproduced. Some math is simplified to Unicode or kept as source. Static SVG support excludes scripts and external references in embedded diagrams.
 
 ### Annotations
 
@@ -81,6 +97,8 @@ PDF reading order, repeated headers, columns and notes are inferred from the tex
 Selections refer to the source passage across line wraps. If a resize makes a selection too large to fit, Peruse clears it with a warning.
 
 ## The library
+
+When there’s room, a graphics terminal shows the selected book’s cover and reading progress. Click the cover to open the book. The preview disappears on narrow screens, during multi-select or when illustrations are set to Off.
 
 Use **o** to open the file browser. **Enter** descends into a folder or opens a book. **←** goes up one level, **~** jumps home, **.** toggles hidden files, and **g** accepts a path. You can also paste a path on the welcome screen. To follow a folder, go inside and press **a**, then confirm. Folder imports skip hidden files, hidden folders and standalone images so cover art stays out of the library. Open any of these files directly to add it.
 
@@ -115,7 +133,9 @@ Turning past the final page marks a book finished. Choose the next volume in ser
 
 Press **,** to preview these settings on the page and adjust paragraph spacing, justification, illustrations, mouse capture or pace. The time estimate can cover a book or the current chapter. The pace counts roughly two Han or kana characters per word. Use the arrow keys to make changes and **Esc** to return. **Restore defaults** asks before resetting. For one session, try `peruse --quiet --no-mouse --width 60`.
 
-Set `NO_COLOR=1` for monochrome output. Set `PERUSE_GRAPHICS` to `kitty`, `iterm`, `ansi` or `mono` to override detection. Peruse prefers character graphics under tmux and screen. Detailed scans are hard to read as character art. Use a graphics terminal or local OCR for those pages.
+Peruse detects Kitty graphics (including Ghostty and WezTerm) and iTerm2. It can also ask an unidentified terminal directly without pausing startup. Under tmux, Kitty graphics require passthrough on the outer terminal. If tmux blocks the query, Peruse falls back to text or character art. GNU Screen uses the fallback too.
+
+Set `NO_COLOR=1` for monochrome output. To override detection, set `PERUSE_GRAPHICS` to `kitty`, `iterm`, `ansi` or `mono`. Detailed scans are hard to read as character art. Use a graphics terminal or local OCR for those pages.
 
 Peruse uses the terminal’s palette on displays with 16 or fewer colors. Font coverage, right-to-left shaping and some emoji widths depend on the terminal. Search, selections and exported quotations use the text’s logical order.
 

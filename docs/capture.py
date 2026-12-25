@@ -6,10 +6,11 @@ import argparse
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import pymupdf
+from atlas import atlas
 
 from peruse.library import Library
 from peruse.model import Position
@@ -41,14 +42,8 @@ def collection(home):
             if progress:
                 db.save(item.id, Position(), progress)
         db.set_favorite(item.id, True)
-    path = folder / "Proof.pdf"
-    with pymupdf.open() as doc:
-        page = doc.new_page(width=380, height=440)
-        page.draw_rect((30, 20, 350, 80), fill=(0, 0.4, 0.45))
-        page.insert_text((36, 60), "A proof in two pages", fontsize=24, color=(1, 1, 1))
-        page.insert_text((36, 115), "A quiet reading room.", fontsize=16)
-        doc.new_page(width=380, height=440).insert_text((36, 80), "Second page.")
-        doc.save(path)
+    path = folder / "Tides.pdf"
+    atlas(path)
     return path
 
 
@@ -157,16 +152,49 @@ def exercise(home, dest, binary=None):
             peek("press", "2")
             exit_reader()
 
-        start(pdf, size="68x22")
-        peek("wait", "quiet reading room")
-        peek("press", "p")
-        capture("pdf", "1 / 2")
-        peek("press", "w")
-        capture("width", "Width")
+        # Exercise live negotiation without a terminal brand in the environment.
+        start(pdf, size="90x30", mode=["--env", "TERM_PROGRAM=", "--env", "TERM=xterm-256color"])
+        peek("wait", "fit width")
+        capture("pdf", "1 / 8", "images:")
+        peek("click", "16,45")
+        capture("linked", "2 / 8", "images:")
+        peek("press", "u", "P")
+        for _ in range(50):
+            if peek("look", "--now").count(" cells, ") == 8:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(peek("look"))
+        capture("pages", "Pages", "1 / 8", "images:")
+        peek("press", "2", "Enter", "w")
+        capture("width", "2 / 8", "Width", "images:")
         peek("press", "Space")
-        capture("turned", "2 / 2")
+        capture("panned", "2 / 8", "Width", "images:")
+        peek("press", "PageDown")
+        capture("turned", "3 / 8", "Width", "images:")
+        peek("press", "0", "D")
+        capture("night", "3 / 8", "images:")
+        peek("press", "Tab")
+        peek("resize", "108x28")
+        capture("covers", "Library", "An Atlas of Tides", "images:")
+        peek("press", "Enter")
+        peek("wait", "3 / 8")
+        exit_reader()
+
+        start(pdf, size="90x30")
+        peek("wait", "3 / 8")
+        capture("resumed", "3 / 8", "images:")
         peek("press", "p")
-        peek("wait", "Second page")
+        peek("wait", "limpets")
+        capture("reflow", "limpets")
+        exit_reader()
+
+        start(pdf, size="68x22", mode=["--env", "PERUSE_GRAPHICS=mono"])
+        peek("wait", "limpets")
+        peek("press", "p")
+        capture("fallback", "3 / 8")
+        if "images:" in peek("look"):
+            raise AssertionError("Forced character art should not send image data")
         exit_reader()
     finally:
         subprocess.run(["tuipeek", "-n", session, "stop"], check=False)

@@ -24,7 +24,7 @@ cargo install --locked --git https://github.com/yungibly/tuipeek --rev ffa7b69dc
 uv run python docs/capture.py
 ```
 
-The [walkthrough](capture.py) creates a temporary library, reads the bundled story, follows a footnote, changes views, drags a passage, writes a note and searches across paragraphs. It tries different window sizes and color modes, opens a generated PDF, turns a page at fit width and checks clean exit. Look in `build/captures/` for the screenshots, or download the **terminal-screens** artifact from the **Terminal walkthrough** job in GitHub Actions.
+The [walkthrough](capture.py) creates a temporary library, reads the bundled story, follows a footnote, changes views, drags a passage, writes a note and searches across paragraphs. It tries different window sizes and color modes, opens a generated illustrated PDF without terminal brand information, follows a page link, checks all eight thumbnails, pans and turns a page at fit width, toggles night view, reopens the book and checks text fallback and clean exit. Look in `build/captures/` for the screenshots, or download the **terminal-screens** artifact from the **Terminal walkthrough** job in GitHub Actions.
 
 Inspect the results at small and large sizes before updating the documentation. To refresh the four published frames, run `cp build/captures/{reading,library,footnote,search}.png docs/` in Bash.
 
