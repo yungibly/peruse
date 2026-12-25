@@ -139,7 +139,9 @@ def _prose(text: str, width: int) -> Iterator[tuple[int, int]]:
     yield previous
 
 
-def wrap(block: Block, section: int, index: int, width: int) -> Iterator[Row]:
+def wrap(
+    block: Block, section: int, index: int, width: int, *, verse_margin: int = 0
+) -> Iterator[Row]:
     kind = block.kind
     prefix = {"quote": "│  ", "pre": "  ", "verse": "  ", "image": "◇  "}.get(kind, "")
     if width < 10:
@@ -158,9 +160,12 @@ def wrap(block: Block, section: int, index: int, width: int) -> Iterator[Row]:
         start = len(text) - len(text.lstrip("\n"))
         text = text[start:].rstrip("\n")
     measure = max(2, width - cells(prefix))
+    # Prefer intact verse lines. Borrow a little of the side margins only
+    # if the whole line fits, otherwise use the ordinary hanging indent.
+    limit = measure + verse_margin if kind == "verse" else measure
     for logical in text.split("\n"):
         line = clean(logical)
-        if kind == "verse" and width >= 12 and cells(line) > measure:
+        if kind == "verse" and width >= 12 and cells(line) > limit:
             # A continuation is not a new line of the poem.
             first = next(_prose(line, measure), None)
             if first:
@@ -172,7 +177,7 @@ def wrap(block: Block, section: int, index: int, width: int) -> Iterator[Row]:
             start += len(logical) + 1
             continue
         lines = (
-            _prose(line, measure) if kind in {"p", "quote"} else _wrap(line, measure, kind == "pre")
+            _prose(line, measure) if kind in {"p", "quote"} else _wrap(line, limit, kind == "pre")
         )
         for a, b in lines:
             value = line[a:b] if kind == "pre" else line[a:b].rstrip(" \t")
@@ -209,14 +214,20 @@ class _Wrapped:
 class Layout:
     """An LRU of wrapped blocks. A cursor is a source location, never a screen y."""
 
-    def __init__(self, book: Book, width: int, compact: bool = False):
+    def __init__(self, book: Book, width: int, compact: bool = False, *, verse_margin: int = 0):
         self.book, self.width, self.compact = book, width, compact
+        self.verse_margin = verse_margin
         self._cache: OrderedDict[tuple[int, int], _Wrapped] = OrderedDict()
 
     def clamp(self, pos: Position) -> Position:
         s = min(max(0, pos.section), len(self.book.sections) - 1)
         blocks = self.book.sections[s].blocks
         b = min(max(0, pos.block), max(0, len(blocks) - 1))
+        if blocks and blocks[b].kind == "placeholder":
+            # When a caption moves to the back of a book, saved places in
+            # the surrounding text must keep their original block numbers.
+            here = Position(s, b)
+            return self._adjacent(here, 1) or self._adjacent(here, -1) or here
         return Position(s, b, min(max(0, pos.offset), len(blocks[b].text) if blocks else 0))
 
     def block(self, pos: Position) -> Block:
@@ -228,7 +239,8 @@ class Layout:
         if key in self._cache:
             self._cache.move_to_end(key)
         else:
-            self._cache[key] = _Wrapped([], wrap(self.block(pos), *key, self.width))
+            rows = wrap(self.block(pos), *key, self.width, verse_margin=self.verse_margin)
+            self._cache[key] = _Wrapped([], rows)
             if len(self._cache) > 256:
                 self._cache.popitem(last=False)
         lines = self._cache[key]
@@ -238,22 +250,28 @@ class Layout:
         return lines
 
     def _adjacent(self, pos: Position, direction: int) -> Position | None:
-        s, b = pos.section, pos.block + direction
-        if b < 0:
-            if s == 0:
-                return None
-            s -= 1
-            b = max(0, len(self.book.sections[s].blocks) - 1)
-        elif b >= len(self.book.sections[s].blocks):
-            if s + 1 >= len(self.book.sections):
-                return None
-            s, b = s + 1, 0
-        return Position(s, b)
+        s, b = pos.section, pos.block
+        while True:
+            b += direction
+            if b < 0:
+                if s == 0:
+                    return None
+                s -= 1
+                b = max(0, len(self.book.sections[s].blocks) - 1)
+            elif b >= len(self.book.sections[s].blocks):
+                if s + 1 >= len(self.book.sections):
+                    return None
+                s, b = s + 1, 0
+            blocks = self.book.sections[s].blocks
+            if not blocks or blocks[b].kind != "placeholder":
+                return Position(s, b)
 
     def _gap(self, before: Position, after: Position) -> int:
         if before.section != after.section:
             return 1 if self.compact or self.book.page else 2
         first, second = self.block(before).kind, self.block(after).kind
+        if first == "image" and second == "caption":
+            return 0
         if first == second == "verse":
             return int("\n" in self.block(before).text)
         if first == second and first in {"list", "pre", "caption"}:
@@ -303,7 +321,7 @@ class Layout:
         return len(blocks) == 1 and blocks[0].kind == "image"
 
     def backfill(
-        self, pos: Position, height: int, thumbnails: int = 0, *, include=False
+        self, pos: Position, height: int, thumbnails: int = 0, *, include=False, opening_margin=0
     ) -> Position:
         """Fit preceding lines into a column, without spilling past its bottom.
 
@@ -327,8 +345,14 @@ class Layout:
             space -= 1
             if thumbnails and not row.pos.offset and self.block(row.pos).image:
                 space -= thumbnails
-            if space < 0:
+            if space < -opening_margin:
                 break
+            if space < 0:
+                # The title page can occupy its lower margin. Preserve
+                # that same page break on the first Back after a restart.
+                if self.book.start and row.pos == self.move(self.book.start, 0):
+                    return self.book.start
+                continue
             result = row.pos
         return result or pos
 
@@ -355,6 +379,15 @@ class Layout:
         while i > 0 and rows[i] is None:
             i -= 1
         last = rows[i]
+        if self.block(following.pos).kind == "caption":
+            # The thumbnail reserves blank rows above its label. Move the
+            # whole figure if possible, but always let a tall figure advance.
+            j = i
+            while j >= 0 and rows[j] and self.block(rows[j].pos).kind == "caption":
+                j -= 1
+            if j >= 0 and rows[j] and self.block(rows[j].pos).kind == "image":
+                j = first(j)
+                return j if any(rows[:j]) else None
         if i <= 0 or not last or self.block(last.pos).image:
             return None
         kind = self.block(last.pos).kind

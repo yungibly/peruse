@@ -116,6 +116,107 @@ def test_ordinary_books_keep_their_preface_and_footer():
     assert book.start is None and book.backmatter is None
 
 
+def test_opening_heading_replaces_duplicate_footer_but_keeps_progress_controls():
+    opening = Position(0, 1)
+    book = Book(
+        Metadata("Travel"),
+        [
+            Section(
+                "Travel",
+                [
+                    Block("Preface"),
+                    Block("\n\nCHAPTER I.", "h2"),
+                    Block("harbour " * 22000),
+                ],
+            )
+        ],
+        [Entry("Chapter I", opening)],
+        start=opening,
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(first := Screen(80, 24))
+    assert "CHAPTER I." in first.text() and not first.lines[-1]
+    reader.draw(settings := Screen(80, 24), preview_footer=True)
+    assert settings.text().splitlines()[-1].strip() == "0%"
+    reader.prefs.minutes = True
+    reader.draw(timed := Screen(80, 24))
+    assert "left" in timed.text().splitlines()[-1]
+    reader.prefs.minutes = False
+    assert reader.turn(1)
+    reader.draw(second := Screen(80, 24))
+    footer = second.text().splitlines()[-1]
+    assert "Chapter I" in footer and "<1%" in footer
+    assert second.clicked(23, footer.index("Chapter")) == ("key", "t")
+    assert second.clicked(23, footer.index("%")) == ("key", "g")
+    reader.move_to(Position(), True)
+    reader.draw(front := Screen(80, 24))
+    assert "Front matter" in front.text().splitlines()[-1]
+
+
+def test_visible_heading_does_not_repeat_at_later_chapter_or_end():
+    second = Position(0, 2)
+    blocks = [Block("A", "h1"), Block("tide " * 500), Block("Bay", "h2"), Block("low " * 500)]
+    book = Book(
+        Metadata("Harbour"),
+        [Section("Bay", blocks)],
+        [Entry("A", Position()), Entry("Bay", second)],
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(first := Screen(80, 24))
+    assert not first.lines[-1]
+    reader.move_to(second, True)
+    reader.draw(page := Screen(80, 24))
+    assert page.text().count("Bay") == 1
+    assert page.text().splitlines()[-1].strip().endswith("%")
+    reader.end()
+    reader.draw(last := Screen(80, 24))
+    assert "Bay" in last.text() and "End" in last.text().splitlines()[-1]
+
+
+@pytest.mark.parametrize("cols,rows,count", [(80, 24, 3), (116, 32, 4)])
+def test_opening_stanzas_keep_their_last_line_across_turn_and_resume(cols, rows, count):
+    start = Position(0, 1)
+    blocks = [Block("Preface"), Block("\n\nThe Poem", "h2")]
+    for i in range(9):
+        blocks.append(Block(f"{i} first\nsecond\nthird\nfourth\nfifth\n\xa0\xa0refrain", "verse"))
+    book = Book(
+        Metadata("Verse"),
+        [Section("Verse", blocks)],
+        [Entry("The Poem", start)],
+        start=start,
+    )
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(first := Screen(cols, rows))
+    assert first.text().count("refrain") == count
+    assert reader.after == Position(0, count + 2)
+    assert reader.text_points[-1][0] == rows - 2 and not first.lines[-1]
+    assert reader.turn(1)
+    reader.draw(second := Screen(cols, rows))
+    reopened = replace(_item(book), opened=1, status="reading", pos=reader.pos)
+    resumed = Reading(book, reopened, Preferences(), [])
+    resumed.draw(Screen(cols, rows))
+    assert resumed.turn(-1)
+    resumed.draw(previous := Screen(cols, rows))
+    assert resumed.pos == start and previous.text() == first.text()
+    assert resumed.turn(1)
+    resumed.draw(again := Screen(cols, rows))
+    assert again.text() == second.text()
+
+
+def test_verse_overhang_preserves_alignment_and_selection_after_resize():
+    line = "Deep into that darkness peering, long I stood there wondering, fearing,"
+    book = Book(Metadata("Verse"), [Section("Verse", [Block(f"Opening\n{line}", "verse")])])
+    reader = Reading(book, _item(book), Preferences(), [])
+    reader.draw(page := Screen(80, 24))
+    assert line in page.text()
+    y, x, *_ = reader.text_points[1]
+    assert 2 <= x == reader.text_points[0][1] and x + cells(line) <= 78
+    reader.select_words(reader.word_at(y, x), reader.word_at(y, x + cells(line) - 1))
+    assert reader.quote() == (Position(0, 0, 8), line)
+    reader.draw(Screen(74, 24))  # Same prose width, less space in the margins.
+    assert len(reader.rows) == 3 and reader.quote() == (Position(0, 0, 8), line)
+
+
 def test_illustration_captions_remain_searchable_but_distinct_from_dialogue(tmp_path):
     body = (
         '<h2 id="two"><br/><span class="caption">Sails up.</span><br/><br/>Chapter II.</h2>'
