@@ -11,6 +11,7 @@ from .library import Item, natural
 from .model import Position
 from .panels import Choice, Field, Panel
 from .shelfviews import (
+    BookChoice,
     FileChoice,
     FileView,
     LibraryView,
@@ -38,7 +39,7 @@ EMPTY = {
 }
 
 
-def as_choice(item: Item, order: str) -> Choice:
+def as_choice(item: Item, order: str) -> BookChoice:
     status = ""
     if item.missing:
         status = "Missing"
@@ -50,7 +51,30 @@ def as_choice(item: Item, order: str) -> Choice:
     if order == "series" and item.meta.series:
         detail = f"{item.meta.series} {item.meta.number}".strip()
     star = "★ " if item.favorite else ""
-    return Choice(star + item.meta.title, item, detail, status)
+    return BookChoice(star + item.meta.title, item, detail, status)
+
+
+def book_choices(items, order):
+    choices = [as_choice(item, order) for item in items]
+    groups = {}
+    for choice in choices:
+        key = choice.value.meta.title.casefold(), choice.detail.casefold()
+        groups.setdefault(key, []).append(choice)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        formats = Counter(book_format(e.value) for e in group)
+        names = Counter(e.value.path.name for e in group)
+        for entry in group:
+            fmt = book_format(entry.value)
+            path = entry.value.path
+            if formats[fmt] == 1:
+                entry.edition = fmt
+            elif names[path.name] == 1:
+                entry.edition = path.name
+            else:
+                entry.edition = path.parent.name or str(path.parent)
+    return choices
 
 
 class Shelf:
@@ -140,7 +164,7 @@ class Shelf:
             p.title = (value.name or str(value)) if isinstance(value, Path) else value
         if self.marked:
             self.marked.intersection_update(b.id for b in items)
-        p.entries = [as_choice(item, self.order) for item in items]
+        p.entries = book_choices(items, self.order)
         if self.group and self.group[0] == "Author":
             for entry in p.entries:
                 if entry.detail == p.title:

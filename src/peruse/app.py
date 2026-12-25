@@ -18,7 +18,7 @@ from .panels import Choice, Field, Panel, hints, reading_panel
 from .reading import Preferences, Reading
 from .readtools import ReadTools
 from .screen import THEMES, Screen, color_depth
-from .shelf import Shelf, as_choice
+from .shelf import Shelf, book_choices
 
 ERRORS = (OSError, BookError, ValueError, sqlite3.Error)
 
@@ -622,7 +622,7 @@ class App:
         items = [
             i for i in self.db.items(query[:512]) if not i.missing and i.id != self.reader.item.id
         ]
-        panel.entries = [as_choice(i, "recent") for i in items]
+        panel.entries = book_choices(items, "recent")
         panel.index = 0
         panel.message = (
             "No matches" if query else "No other books yet. Press Esc, then o to browse."

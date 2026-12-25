@@ -435,13 +435,23 @@ class ReadTools:
 
         def preview(a):
             if self.r and a.book_id == self.r.item.id and not self.r.book.page:
-                block = self.r.layout.block(self.r.layout.clamp(a.pos))
+                pos = self.r.layout.clamp(a.pos)
+                block = self.r.layout.block(pos)
                 if a.text and block.text[a.pos.offset :].startswith(a.text):
                     left = max(0, a.pos.offset - 180)
                     begin = a.pos.offset - left
-                    return Excerpt(
-                        a.chapter, block.text[left : left + 900], (begin, begin + len(a.text))
-                    )
+                    text = block.text[left : left + 900]
+                    # A bookmark can already quote a complete paragraph in
+                    # the list. Include its surroundings in the preview.
+                    if not a.note and text == a.text:
+                        blocks = self.r.book.sections[pos.section].blocks
+                        if pos.block and not left:
+                            lead = blocks[pos.block - 1].text[-180:].strip() + "\n"
+                            begin += len(lead)
+                            text = lead + text
+                        if pos.block + 1 < len(blocks) and blocks[pos.block + 1].kind == "p":
+                            text += "\n" + blocks[pos.block + 1].text[:240]
+                    return Excerpt(a.chapter, text, (begin, begin + len(a.text)))
             return Excerpt(a.chapter, a.text[:1200])
 
         panel = Panel(

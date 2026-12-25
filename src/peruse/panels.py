@@ -392,7 +392,11 @@ class Panel:
                 indicator = f"{self.index + 1}–{self.index + self.page_size} of {len(rows)}"
                 out.put(bottom, left + width - len(indicator), indicator, "muted")
         elif options:
-            detail = self.tag != "search" and out.h >= 15 and any(e.detail for e in options)
+            detail = (
+                self.tag not in {"search", "switch"}
+                and out.h >= 15
+                and any(e.detail for e in options)
+            )
             stride = 3 if detail and self.tag == "welcome" else 2 if detail else 1
             preview = self.preview and out.h >= 20
             extra = min(7, out.h // 4) if preview else 0

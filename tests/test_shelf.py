@@ -278,3 +278,29 @@ async def test_mark_unread_retires_current_copy_and_preserves_bookmarks(app, tmp
     assert app.reader is None and record.status == "new"
     assert record.pos == Position() and record.seconds >= 180
     assert app.db.annotations(item.id) == [note]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_editions_are_distinguishable_on_shelf_and_switcher(app, tmp_path):
+    for name in ["raven.txt", "raven.md", "prose.md", "West/copy.md", "East/copy.md"]:
+        path = book(tmp_path / name, "The Raven")
+        app.db.add(path, Metadata("The Raven", "Edgar Allan Poe"))
+    current = book(tmp_path / "single.md", "A lone title")
+    app.start(current)
+    await settle(app)
+    press(app, "tab")
+    await settle(app)
+    for kind in ("shelf", "switch"):
+        assert app.panel.tag == kind
+        rows = draw(app).splitlines()
+        editions = [row for row in rows if "The Raven" in row]
+        assert len(editions) == 5
+        assert all("Edgar Allan Poe" in row for row in editions)
+        for label in ("TXT", "raven.md", "prose.md", "West", "East"):
+            assert sum(label in row for row in editions) == 1
+        for row in rows:
+            if "A lone title" in row:
+                assert "MD" not in row
+        assert "TXT" in app.draw(26, 14).text()
+        if kind == "shelf":
+            press(app, "tab", "c-p")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 from .layout import cells, clean, cut, wrap
@@ -24,6 +25,30 @@ def book_format(item: Item) -> str:
     if path.suffix.lower() in {".gz", ".bz2", ".xz", ".zip"} and path.with_suffix("").suffix:
         path = path.with_suffix("")
     return path.suffix[1:].upper()
+
+
+@dataclass
+class BookChoice(Choice):
+    edition: str = ""
+
+    def draw_label(self, out, y, x, space, focus, *, marked=False, byline=None):
+        # Both the shelf and switcher use one row per book. Keep author names
+        # in the same column regardless of the length of the progress label.
+        width = space + (cells(self.right) + 2 if self.right else 0)
+        if byline is None:
+            byline = min((width + 2) // 3, 26) if width >= 51 else 0
+        if byline and self.detail:
+            column = x + width - byline - 9
+            out.put(y, column, self.detail, "muted", byline, shorten=True)
+            space = column - 2 - x
+        style = "bold accent" if focus else "accent" if marked else ""
+        # Reserve room for a distinguishing suffix even when the title is
+        # longer than the column. Ordinary shelves carry no extra labels.
+        tag = cut(clean(self.edition), max(0, min(space // 2, space - 4)), "…")
+        room = space - cells(tag) - 2 if tag else space
+        end = out.put(y, x, self.label, style, room, shorten=True)
+        if tag:
+            out.put(y, end + 2, tag, "muted")
 
 
 class PathChoice(Choice):
@@ -175,12 +200,7 @@ class LibraryView(Panel):
         if status:
             out.put(y, left + width - cells(status), status, "accent" if focus else "muted")
         end = left + width - (cells(status) + 2 if status else 0)
-        if byline and entry.detail:
-            column = left + width - byline - 9
-            out.put(y, column, entry.detail, "muted", byline, shorten=True)
-            end = column - 2
-        style = "bold accent" if focus else "accent" if marked else ""
-        out.put(y, x, entry.label, style, end - x, shorten=True)
+        entry.draw_label(out, y, x, end - x, focus, marked=marked, byline=byline)
         out.target(y, left, width, ("choice", index))
 
     def _summary(self, out, y, left, width, byline):
