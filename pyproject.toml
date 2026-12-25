@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "peruse-reader"
-version = "0.1.0"
+version = "0.2.0"
 description = "A quiet terminal reader for books, documents, and comics"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,87 +1,179 @@
-"""Regenerate the two README examples with 'uv run python docs/capture.py'."""
+"""Exercise the installed reader in tuipeek and save real terminal captures."""
 
-import asyncio
-from html import escape
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from peruse.app import App
+import pymupdf
+
 from peruse.library import Library
-from peruse.model import Metadata, Position
-from peruse.screen import THEMES, Screen
-from peruse.shelf import DEMO
+from peruse.model import Position
 
 
-# These samples use 10×21 cells and the standard xterm 256-color palette.
-def color(index):
-    if index >= 232:
-        return "#" + f"{8 + 10 * (index - 232):02x}" * 3
-    levels = [0, 95, 135, 175, 215, 255]
-    return "#" + "".join(f"{levels[(index - 16) // base % 6]:02x}" for base in (36, 6, 1))
-
-
-def write(screen: Screen, name: str):
-    fg, bg, accent, muted, *_ = THEMES[screen.theme]
-    width, height = screen.w * 10, screen.h * 21 + 22
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
-        f'<rect width="{width}" height="{height}" rx="10" fill="{color(bg)}"/>',
-        '<g font-size="16" font-family="SFMono-Regular, Consolas, DejaVu Sans Mono, monospace" xml:space="preserve">',
-    ]
-    for y, pieces in enumerate(screen.lines):
-        for p in pieces:
-            style = p.style.split()
-            ink = muted if "muted" in style else accent if set(style) & {"accent", "link"} else fg
-            attributes = [
-                f'x="{p.x * 10}"',
-                f'y="{y * 21 + 26}"',
-                f'fill="{color(ink)}"',
-                f'textLength="{p.width * 10}"',
-                'lengthAdjust="spacingAndGlyphs"',
-            ]
-            for code, attr in (
-                ("bold", 'font-weight="bold"'),
-                ("italic", 'font-style="italic"'),
-                ("link", 'text-decoration="underline"'),
-            ):
-                if code in style:
-                    attributes.append(attr)
-            value = escape(p.text).replace(" ", "&#160;")
-            parts.append(f"<text {' '.join(attributes)}>{value}</text>")
-    parts.append("</g></svg>")
-    Path(__file__).with_name(name + ".svg").write_text("\n".join(parts) + "\n", encoding="utf-8")
-
-
-async def capture(root):
-    with Library(root) as db:
+def collection(home):
+    # Small working fixtures in an isolated library. Don't touch the reader's books.
+    folder = home / "Books"
+    folder.mkdir()
+    with Library(home) as db:
         db.set_setting("introduced", True)
-        app = App(db)
-        app.prefs.theme = "Dusk"
-        app.start(DEMO)
-        await asyncio.gather(*app.jobs)
-        write(app.draw(86, 24), "reading")
-        await app.shutdown()
-        for i, (title, author, extension, progress) in enumerate(
-            [
-                ("The Raven", "Edgar Allan Poe", "epub", 1),
-                ("The Voyage Out", "Virginia Woolf", "epub", 0),
-                ("Calculus Made Easy", "Silvanus P. Thompson", "pdf", 0.17),
-                ("Middlemarch", "George Eliot", "epub", 0.42),
-            ]
+        for title, author, progress in (
+            ("A Thousand Windows", "Ada Finch", 0),
+            ("The Mill at Westbridge", "Robin Elliot", 1),
+            ("Northern Orchards", "Mae Huang", 0),
+            ("Under the Alder", "Léa Navarro", 0.63),
+            ("An Atlas of Tides", "Joseph Hale", 0.24),
         ):
-            source = root / f"book{i}.{extension}"
-            source.write_bytes(title.encode())
-            item = db.add(source, Metadata(title, author))
+            path = folder / f"{title}.md"
+            page = (
+                "\n\nBy noon the sea had drawn a new coastline."
+                if title == "An Atlas of Tides"
+                else ""
+            )
+            path.write_text(
+                f"---\ntitle: {title}\nauthor: {author}\n---\n\n# {title}{page}", encoding="utf8"
+            )
+            item = db.add(path)
             if progress:
                 db.save(item.id, Position(), progress)
         db.set_favorite(item.id, True)
-        app = App(db)
-        app.prefs.theme = "Dusk"
-        app.start()
-        write(app.draw(86, 16), "library")
-        await app.shutdown()
+    path = folder / "Proof.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=380, height=440)
+        page.draw_rect((30, 20, 350, 80), fill=(0, 0.4, 0.45))
+        page.insert_text((36, 60), "A proof in two pages", fontsize=24, color=(1, 1, 1))
+        page.insert_text((36, 115), "A quiet reading room.", fontsize=16)
+        doc.new_page(width=380, height=440).insert_text((36, 80), "Second page.")
+        doc.save(path)
+    return path
+
+
+def exercise(home, dest):
+    session = f"peruse-{os.getpid()}"
+
+    def peek(*args):
+        proc = subprocess.run(
+            ["tuipeek", "-n", session, *map(str, args)],
+            text=True,
+            check=False,
+            capture_output=True,
+            timeout=45,
+        )
+        if proc.returncode or "terminal not restored" in proc.stdout:
+            raise RuntimeError(f"tuipeek {args!r}\n{proc.stdout}\n{proc.stderr}")
+        return proc.stdout
+
+    def start(*cli, mode=(), size="86x24"):
+        peek(
+            "run",
+            "--size",
+            size,
+            *mode,
+            "--env",
+            f"PERUSE_HOME={home}",
+            sys.executable,
+            "-m",
+            "peruse",
+            *cli,
+        )
+
+    def capture(name, *expected):
+        image = dest / f"{name}.png"
+        peek("look", "--png", image)
+        text = peek("look")
+        for phrase in expected:
+            if phrase not in text:
+                raise AssertionError(f"Missing {phrase!r} in {name}\n{text}")
+        print(image)
+
+    def exit_reader():
+        report = peek("press", "q")
+        if "exited with code 0" not in report:
+            raise AssertionError(report)
+
+    pdf = collection(home)
+    dest.mkdir(exist_ok=True, parents=True)
+    try:
+        start("--demo")
+        peek("wait", "At nine minutes")
+        capture("reading", "The Night Ferry", "pears", "0%")
+        peek("press", "Enter")
+        capture("footnote", "Our school", "teaching my brother")
+        peek("resize", "31x11")
+        capture("footnote-small", "[1]", "Our school")
+        peek("resize", "86x24")
+        peek("press", "Esc", ",", "Down")
+        capture("preferences", "Reading preferences", "Column width", "At nine minutes")
+        peek("press", "Esc")
+        peek("drag", "nine", "eleven")
+        peek("press", "a")
+        capture("selection", "Add note", "nine minutes past eleven")
+        peek("paste", "A late crossing")
+        peek("click", "season")
+        capture("draft", "Add note", "A late crossing")
+        peek("press", "Enter", "B")
+        capture("marks", "A late crossing")
+        peek("do", "press:Esc", "press:/", "type:keeper", "wait:1 / 3")
+        capture("search", "Find in book", "keeper", "light")
+        peek("press", "Down", "Enter")
+        peek("wait", "kettle")
+        peek("press", "u", "Home", "v", "Down", "Space", "Down", "Down", "/")
+        peek("wait", "1 / 1")
+        capture("phrase", "Find in book", "pears.", "last crossing")
+        peek("press", "Enter", "a")
+        capture("quotation", "Add note", "pears.", "last crossing")
+        peek("press", "Esc", "Esc", "Tab")
+        peek("resize", "86x16")
+        capture("library", "Library", "The Night Ferry", "An Atlas of Tides", "Read")
+        peek("click", "--right", "Orchards")
+        capture("actions", "Northern Orchards", "favorite")
+        peek("press", "Esc")
+        peek("sizes", "36x12", "80x24", "142x38", "--png", dest / "shelf-sizes.png")
+        peek("press", "x", "Tab", "Ctrl+p")
+        peek("wait", "Switch books")
+        peek("do", "type:atlas", "press:Enter", "wait:new coastline")
+        capture("switch", "An Atlas of Tides", "new coastline")
+        exit_reader()
+
+        for label, mode in (
+            ("light", ["--light"]),
+            ("basic", ["--colors", "16"]),
+            ("plain", ["--colors", "none"]),
+        ):
+            start("--demo", mode=mode, size="72x20")
+            peek("wait", "The Night Ferry")
+            report = peek("press", "Home", "?")
+            if "colours that" in report:
+                raise AssertionError(report)
+            capture(label, "Commands", "Table of contents")
+            peek("do", "type:settings", "press:Enter", "wait:Reading preferences")
+            peek("press", "Esc", "2")
+            peek("sizes", "40x12", "80x24", "152x36", "--png", dest / f"{label}-sizes.png")
+            peek("press", "2")
+            exit_reader()
+
+        start(pdf, size="68x22")
+        peek("wait", "quiet reading room")
+        peek("press", "p")
+        capture("pdf", "1 / 2")
+        peek("press", "w")
+        capture("width", "Width")
+        peek("press", "Space")
+        capture("turned", "2 / 2")
+        peek("press", "p")
+        peek("wait", "Second page")
+        exit_reader()
+    finally:
+        subprocess.run(["tuipeek", "-n", session, "stop"], check=False)
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as tmp:
-        asyncio.run(capture(Path(tmp)))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, nargs="?", default=Path("build/captures"))
+    args = parser.parse_args()
+    with TemporaryDirectory() as folder:
+        exercise(Path(folder), args.output.resolve())

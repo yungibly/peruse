@@ -150,6 +150,7 @@ async def test_graphics_and_scanned_pages(app, tmp_path):
 
 
 async def test_image_preview_and_footnote_mouse(app, tmp_path):
+    app.prefs.illustrations = "On"
     Image.new("RGB", (40, 60), "red").save(tmp_path / "test.png")
     path = tmp_path / "book.md"
     path.write_text("# A book\n\n![Plate one](test.png)\n\nWords here.", encoding="utf8")

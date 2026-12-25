@@ -28,7 +28,7 @@ _TAGS = {
 
 
 def _load(path: Path, *, sample: bool) -> etree._Element:
-    if path.name.lower().endswith(".zip"):
+    if path.name.lower().endswith((".zip", ".fbz")):
         with ZipFile(path) as archive:
             names = [
                 name

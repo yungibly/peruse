@@ -13,7 +13,20 @@ uv run ruff format --check src tests docs
 uv build
 ```
 
-Use a temporary `PERUSE_HOME` to test reading history separately from your daily library. To regenerate the README previews, run `uv run python docs/capture.py`. The script draws the bundled story and an example collection through the same screen code as the terminal.
+Use a temporary `PERUSE_HOME` to test reading history separately from your daily library.
+
+## Walk through the terminal
+
+[tuipeek](https://github.com/yungibly/tuipeek) drives the installed reader in a pseudo-terminal. To match CI, build the pinned revision with Ghostty graphics support. With Cargo’s bin directory on your path, run the following from the repository root.
+
+```sh
+cargo install --locked --git https://github.com/yungibly/tuipeek --rev ffa7b69dc1a8ef015a662c48c7d2ea712b09e7be tuipeek
+uv run python docs/capture.py
+```
+
+The [walkthrough](capture.py) creates a temporary library, reads the bundled story, follows a footnote, changes views, drags a passage, writes a note and searches across paragraphs. It tries different window sizes and color modes, opens a generated PDF, turns a page at fit width and checks clean exit. Look in `build/captures/` for the screenshots, or download the **terminal-screens** artifact from the **Terminal walkthrough** job in GitHub Actions.
+
+Inspect the results at small and large sizes before updating the documentation. To refresh the four published frames, run `cp build/captures/{reading,library,footnote,search}.png docs/` in Bash.
 
 ## How it fits together
 

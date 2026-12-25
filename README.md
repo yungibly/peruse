@@ -1,70 +1,74 @@
 # Peruse
 
-A quiet terminal reader for books, documents and comics. Open a file, turn the page with **Space**, and quit with **q**. Run `peruse` tomorrow and the same passage is waiting, even if your terminal has changed size.
+A quiet terminal reader for books, documents and comics. Press **Space** to turn the page, **q** to leave, then run `peruse` tomorrow. You’ll be at the same passage, even in a different-sized terminal.
 
-![The opening page of The Night Ferry in Peruse, with a centered column and a small progress line](docs/reading.svg)
+![The first page of The Night Ferry in Peruse](docs/reading.png)
 
-## Try it
+## Try a page
 
-With [uv](https://docs.astral.sh/uv/), read the included short story in one command.
+With [uv](https://docs.astral.sh/uv/), open the included short story in one command.
 
 ```sh
 uvx --from git+https://github.com/yungibly/peruse peruse --demo
 ```
 
-To keep the command, install it with `uv tool install git+https://github.com/yungibly/peruse` or `pipx install git+https://github.com/yungibly/peruse`. Peruse uses Python 3.11 or later. Use a modern VT-compatible terminal on Linux, macOS or Windows.
+Press **Enter** on the first page to read the footnote. **Esc** brings the whole page back. If you forget a shortcut, press **?** and type what you want to do.
+
+To keep Peruse, install it with `uv tool install git+https://github.com/yungibly/peruse` or `pipx install git+https://github.com/yungibly/peruse`. It runs in a VT-compatible terminal on Linux, macOS or Windows with Python 3.11 or later.
 
 ```sh
 peruse "A Room of One’s Own.epub"
 peruse research.pdf
 peruse ~/Books
-peruse -l
 peruse woolf room
+peruse -l
 peruse
 ```
 
-Opening a book adds it to your library in place. Opening a folder tracks it, including subfolders. The library refreshes when you visit it. A few words from the title, author, series or path open a unique match or show a short list.
+## Settle in
 
-## While reading
+Peruse starts with your terminal colors, one centered column and a single line for chapter and progress. **s** hides that line. Press **,** to try a different width, spacing or theme and see the change on the page. No configuration file is needed.
 
-| Key | Action |
+| To… | Press |
 | --- | --- |
-| **Space** / **←** | Turn the page forward or back |
-| **↓** / **↑** | Move one line |
-| **Tab** | Open your library |
-| **t** / **g** | Browse contents or jump to a chapter, a PDF page or a percentage |
-| **/** | Search the book. Move through matches with **n** and **N** |
-| **Enter** / **u** | Follow a link or peek at a footnote, then jump back with **u** |
-| **p** | See an illustration or switch between PDF text and the original page |
-| **b** / **B** | Bookmark your place or browse marks and export notes |
-| **v** / **a** | Select a passage or write a note |
-| **s** | Hide or restore the progress line |
-| **,** | Adjust reading preferences |
-| **?** | Find a command by name and press **Enter** to run it |
-| **q** | Save and quit |
+| Turn forward or back | **Space** or **←** |
+| Move one line | **↓** or **↑** |
+| Look through the contents or jump to a page, chapter or percentage | **t** or **g** |
+| Find a passage and step through matches | **/** then **n** or **N** |
+| Follow a link or read a footnote | **Enter** |
+| Backtrack after a jump | **u** |
+| See a picture or the original PDF page | **p** |
+| Bookmark this spot or open your marks | **b** or **B** |
+| Highlight, copy or annotate a passage | **v** or drag across text |
+| Write a note | **a** |
+| Switch books or see the whole library | **Ctrl+P** or **Tab** |
 
-Peruse starts with your terminal colors, a centered 68-cell column, and a single line for the chapter and progress. The screenshots use the optional Dusk colors. Try **2** for a two-page spread in a wide terminal, **+** or **−** to adjust the width, and **m** for estimated time left.
+New EPUBs open at the start of the text when the book identifies it. **Home** takes you to the very front and **J** brings you back to the text. On a wide screen, try **2** for facing pages. For an estimate of time left, press **m**.
 
 ## Your library
 
-![An example Peruse library with five titles, authors, formats and reading progress](docs/library.svg)
+![The Peruse library with titles, authors, favorites and progress](docs/library.png)
 
-Press **o** to browse. Inside a folder, **a** adds its books. Use **/** to find a book, **\*** to favorite it, **S** to put it on a named shelf and **f** to filter. When you finish a volume, Peruse can offer the next one in the series.
+Open a file to add it in place. Open a folder to track it and its subfolders. On your next visit to the library, Peruse checks for changes. A few words from a title, author, series or path open a unique match or show a short list.
 
-State lives in a local SQLite database. No account or configuration file is needed. Books stay where you put them. Renamed files can recover their notes and position by content when the old path is gone.
+Press **f** to browse by author, series, format, folder or reading status. Use **e** or right-click to see what you can do with a book. To organize several at once, press **x** on each and **S** to put them on a shelf. When you finish a volume, Peruse can offer the next one in the series.
+
+Books stay where you put them. Your place, notes, shelves and preferences live in a local SQLite database. Export your notes to Markdown from **B** or run `peruse --export`.
 
 ## What opens
 
 | Included | Formats |
 | --- | --- |
-| Books | EPUB 2 and 3, FictionBook and zipped FB2, compatible DRM-free MOBI, PalmDOC, PRC, AZW and AZW3 |
+| Books | EPUB 2 and 3, Kobo KEPUB, FictionBook and zipped FB2, compatible DRM-free MOBI, PalmDOC, PRC, AZW and AZW3 |
 | Documents | PDF, XPS, OpenXPS, DOCX, DOCM, ODT, FODT and RTF |
-| Text | HTML, XHTML, Markdown and plain text, including gzip and bzip2 text files |
+| Text | HTML, XHTML, Markdown, plain text, TXTz and HTMLz, plus gzip, bzip2 and xz variants |
 | Slides | PowerPoint Open XML and OpenDocument presentations |
 | Comics and images | CBZ, CBT, JPEG, PNG, WebP, GIF, TIFF, BMP, JPEG 2000, AVIF and static SVG |
 
-Optional local tools add DjVu, CBR, CB7, legacy Word and ebook formats, Org, LaTeX, notebooks and more. Run `peruse --formats` for the extension list. [The guide](docs/guide.md#optional-tools) maps each format to its helper.
+Run `peruse --formats` to check extensions and installed helpers. [Optional local tools](docs/guide.md#optional-tools) add DjVu, CBR, CB7, older Word and ebook formats, Org, LaTeX, notebooks and more. Encrypted books require an unprotected copy.
 
-PDF text reflows in ordinary terminals. Scans open in page view. Kitty graphics and iTerm2 display full images in supported terminals. Elsewhere Peruse uses colored half blocks or monochrome characters. Press **O** for local OCR if Tesseract is installed.
+PDF text reflows. Scans open in page view, where **w** fits the width. Kitty-compatible graphics terminals and iTerm2 can display full images. Other terminals use character art in page view. Press **O** for local OCR with Tesseract.
 
 [Reading guide](docs/guide.md) · [Development and tests](docs/development.md) · [CI](https://github.com/yungibly/peruse/actions/workflows/ci.yml)
+
+Screens captured with [tuipeek](https://github.com/yungibly/tuipeek).

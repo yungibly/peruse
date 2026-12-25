@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
@@ -172,12 +172,16 @@ def _fold(value: str) -> str:
     )
 
 
-def _natural(value: str) -> tuple:
+def natural(value: str) -> tuple:
     # Extremely long runs of digits in untrusted metadata can exceed int's limit.
     return tuple(
         (0, int(s)) if s.isdecimal() and len(s) < 32 else (1, s)
         for s in re.split(r"(\d+)", _fold(value))
     )
+
+
+def _ids(book_id: int | Iterable[int]) -> tuple[int, ...]:
+    return (book_id,) if isinstance(book_id, int) else tuple(book_id)
 
 
 class _Cancelled(Exception):
@@ -299,6 +303,13 @@ class Library:
             self._db.execute(sql, args)
             self._listing = None
 
+    def _edit(self, sql: str, book_id: int | Iterable[int], *values) -> None:
+        """Change a single book or a whole selection in one transaction."""
+        ids = _ids(book_id)
+        with self._lock, self._db:
+            self._db.executemany(sql, ((*values, i) for i in ids))
+            self._listing = None
+
     def get(self, book_id: int) -> Item | None:
         rows = self._rows("SELECT * FROM books WHERE id=?", (book_id,))
         return _item(rows[0]) if rows else None
@@ -307,18 +318,39 @@ class Library:
         rows = self._rows("SELECT * FROM books WHERE path=?", (str(_canonical(path)),))
         return _item(rows[0]) if rows else None
 
+    def resolve(self, book_id: int) -> Item | None:
+        """Follow a saved identity, even when a different file took its old name."""
+        rows = self._rows("SELECT * FROM books WHERE id=?", (book_id,))
+        if not rows:
+            return None
+        row = rows[0]
+        path = Path(row["path"])
+        missing = _missing(path)
+        if not (missing and row["missing"]) and _vacated(row, row["digest"], None):
+            self._recover([row])
+            if (item := self.get(book_id)) is None or item.path != path:
+                return item
+        if bool(row["missing"]) != missing:
+            self._write(
+                "UPDATE books SET missing=? WHERE id=? AND path=?", (missing, book_id, str(path))
+            )
+            return self.get(book_id)
+        return _item(row)
+
     def recent(self) -> Item | None:
         """Most recently opened book that still exists, even before a rescan."""
-        rows = self._rows("SELECT id, path FROM books WHERE opened>0 ORDER BY opened DESC")
+        rows = self._rows("SELECT id FROM books WHERE opened>0 ORDER BY opened DESC")
         for row in rows:
             try:
-                if not Path(row["path"]).is_file():
-                    continue
+                if (item := self.resolve(row["id"])) and not item.missing and item.path.is_file():
+                    return item
             except OSError:
                 continue
-            if item := self.get(row["id"]):
-                return replace(item, missing=False) if item.missing else item
         return None
+
+    def has_sources(self) -> bool:
+        """A standalone book needs a disk check even without tracked folders."""
+        return bool(self._rows("SELECT 1 FROM roots UNION ALL SELECT 1 FROM books LIMIT 1"))
 
     def shelves(self, book_id: int | None = None) -> list[str]:
         """List populated shelves, optionally restricted to one book."""
@@ -326,9 +358,16 @@ class Library:
             rows = self._rows("SELECT DISTINCT label FROM shelf_members")
         else:
             rows = self._rows("SELECT label FROM shelf_members WHERE book_id=?", (book_id,))
-        return sorted((row["label"] for row in rows), key=_natural)
+        return sorted((row["label"] for row in rows), key=natural)
 
-    def set_shelf(self, book_id: int, name: str, member: bool = True) -> None:
+    def memberships(self) -> dict[str, set[int]]:
+        """Populate shelf counts and selection state without a query per book."""
+        result: dict[str, set[int]] = {}
+        for row in self._rows("SELECT label, book_id FROM shelf_members"):
+            result.setdefault(row["label"], set()).add(row["book_id"])
+        return dict(sorted(result.items(), key=lambda pair: natural(pair[0])))
+
+    def set_shelf(self, book_id: int | Iterable[int], name: str, member: bool = True) -> None:
         """Memberships own their shelf, so the last removal also drops the name."""
         label = _shelf_name(name)
         if not label:
@@ -336,14 +375,42 @@ class Library:
         key = label.casefold()
         if member:
             # First spelling wins, even when another process adds a book at once.
-            self._write(
-                """INSERT OR IGNORE INTO shelf_members(shelf, book_id, label)
-                   VALUES (?, ?, COALESCE(
-                       (SELECT label FROM shelf_members WHERE shelf=? LIMIT 1), ?))""",
-                (key, book_id, key, label),
+            self._edit(
+                """INSERT OR IGNORE INTO shelf_members(shelf, label, book_id)
+                   VALUES (?, COALESCE(
+                       (SELECT label FROM shelf_members WHERE shelf=? LIMIT 1), ?), ?)""",
+                book_id,
+                key,
+                key,
+                label,
             )
         else:
-            self._write("DELETE FROM shelf_members WHERE shelf=? AND book_id=?", (key, book_id))
+            self._edit("DELETE FROM shelf_members WHERE shelf=? AND book_id=?", book_id, key)
+
+    def rename_shelf(self, name: str, new_name: str) -> str:
+        """Rename the entire shelf without silently merging it with another."""
+        old, label = _shelf_name(name).casefold(), _shelf_name(new_name)
+        if not label:
+            raise ValueError("Enter a shelf name.")
+        key = label.casefold()
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if (
+                key != old
+                and self._db.execute(
+                    "SELECT 1 FROM shelf_members WHERE shelf=? LIMIT 1", (key,)
+                ).fetchone()
+            ):
+                raise ValueError(f"A shelf named {label} already exists.")
+            self._db.execute(
+                "UPDATE shelf_members SET shelf=?, label=? WHERE shelf=?", (key, label, old)
+            )
+            self._listing = None
+        return label
+
+    def remove_shelf(self, name: str) -> None:
+        """Drop only the shelf's memberships, keeping all reading data."""
+        self._write("DELETE FROM shelf_members WHERE shelf=?", (_shelf_name(name).casefold(),))
 
     def items(
         self,
@@ -388,25 +455,28 @@ class Library:
             sql += " AND id IN (SELECT book_id FROM shelf_members WHERE shelf=?)"
             params += (shelf_key,)
         orders = {
-            "recent": "opened DESC, added DESC, id DESC",
             "added": "added DESC, id DESC",
             "progress": "CASE WHEN status='finished' THEN 1 ELSE progress END DESC, opened DESC",
         }
         if sort in orders:
             sql += " ORDER BY missing, " + orders[sort]
-        elif sort not in ("title", "author", "series"):
+        elif sort not in ("recent", "title", "author", "series"):
             raise ValueError(f"Unknown library sort {sort!r}")
 
         def sort_key(entry: tuple[Item, str]) -> tuple:
             item = entry[0]
             meta = item.meta
-            if sort == "series":
-                group = (not meta.series, _natural(meta.series), _natural(str(meta.number)))
+            if sort == "recent":
+                # Each import shares an arrival time. Its unread titles belong in
+                # natural order, independent of the scanner's traversal order.
+                group = (-item.opened, -item.added)
+            elif sort == "series":
+                group = (not meta.series, natural(meta.series), natural(str(meta.number)))
             elif sort == "author":
-                group = (not meta.author, _natural(meta.author))
+                group = (not meta.author, natural(meta.author))
             else:
                 group = ()
-            return (item.missing, *group, _natural(meta.title), item.path)
+            return (item.missing, *group, natural(meta.title), item.path)
 
         entries = [(_item(row), row["searchable"]) for row in self._rows(sql, params)]
         if sort not in orders:
@@ -420,8 +490,8 @@ class Library:
                 self._listing = listing
         return listing.matches(())
 
-    def set_favorite(self, book_id: int, favorite: bool) -> None:
-        self._write("UPDATE books SET favorite=? WHERE id=?", (bool(favorite), book_id))
+    def set_favorite(self, book_id: int | Iterable[int], favorite: bool) -> None:
+        self._edit("UPDATE books SET favorite=? WHERE id=?", book_id, bool(favorite))
 
     def mark_opened(self, book_id: int) -> None:
         self._write(
@@ -449,17 +519,17 @@ class Library:
             ),
         )
 
-    def set_status(self, book_id: int, status: str) -> None:
+    def set_status(self, book_id: int | Iterable[int], status: str) -> None:
         """Marking a book new clears its position but keeps notes and reading time."""
         if status == "new":
-            self._write(
+            self._edit(
                 """UPDATE books SET status='new', section=0, block=0, offset=0,
                    progress=0, opened=0 WHERE id=?""",
-                (book_id,),
+                book_id,
             )
         elif status in {"finished", "reading"}:
             # Keep the true position for a later return to reading.
-            self._write("UPDATE books SET status=? WHERE id=?", (status, book_id))
+            self._edit("UPDATE books SET status=? WHERE id=?", book_id, status)
         else:
             raise ValueError(f"Unknown reading status {status!r}")
 
@@ -480,14 +550,16 @@ class Library:
         """Stop discovering new books here. Keep already imported items."""
         self._write("DELETE FROM roots WHERE path=?", (str(_canonical(path)),))
 
-    def remove(self, book_id: int) -> None:
-        """Forget this book and exclude its exact path until explicitly re-added."""
+    def remove(self, book_id: int | Iterable[int]) -> None:
+        """Exclude exact paths until explicitly re-added. Leave all files intact."""
+        rows = [(i,) for i in _ids(book_id)]
         with self._lock, self._db:
             # A symlink inside a tracked folder can point outside that folder.
-            self._db.execute(
-                "INSERT OR IGNORE INTO ignored SELECT path FROM books WHERE id=?", (book_id,)
+            self._db.executemany(
+                "INSERT OR IGNORE INTO ignored SELECT path FROM books WHERE id=?", rows
             )
-            self._db.execute("DELETE FROM books WHERE id=?", (book_id,))
+            self._db.executemany("DELETE FROM books WHERE id=?", rows)
+            self._listing = None
 
     def _check_files(self, *, prune: bool = False, stop: threading.Event | None = None) -> int:
         # Check outside the lock. Match id *and* path in case a file moved in the meantime.
@@ -523,6 +595,79 @@ class Library:
             raise BookError(f"{path.name} was removed from the library during import.")
         return item
 
+    def relocate(self, book_id: int, path: Path) -> None:
+        """Relink a missing book only to an unclaimed, byte-identical file."""
+        rows = self._rows("SELECT id, path, digest FROM books WHERE id=?", (book_id,))
+        if not rows:
+            raise BookError("This book is no longer in the library.")
+        old = Path(rows[0]["path"])
+        path = _canonical(path)
+        if old == path and path.is_file():
+            return
+        if not _missing(old):
+            raise BookError("This book is available at its original location again.")
+        if self.find(path):
+            raise BookError("That file already has its own place in the library.")
+        change = self._index(path, explicit=True, expected={rows[0]["digest"]: rows})
+        if change != "moved":
+            raise BookError(
+                "This file differs from the original. Progress and notes are unchanged."
+            )
+
+    def _recover(
+        self,
+        records: list[sqlite3.Row],
+        stop: threading.Event | None = None,
+        *,
+        siblings_only: bool = False,
+    ) -> int:
+        """Find renamed books before replacing their old content signatures.
+
+        Resume and direct opens may precede a scan. On a regular scan, check
+        displaced standalone books one directory at a time. Only exact matches
+        qualify, so unrelated neighbours and known copies stay untouched.
+        """
+        stop = stop or threading.Event()
+        old = Path(records[0]["path"])
+        expected: dict[bytes, list[sqlite3.Row]] = {}
+        for row in records:
+            expected.setdefault(row["digest"], []).append(row)
+        sizes = {row["size"] for row in records}
+        roots = [] if siblings_only else self.roots()
+        roots.sort(key=lambda root: not old.is_relative_to(root))
+
+        def candidates():
+            # A standalone book can have been renamed in its own folder.
+            if not any(old.is_relative_to(root) for root in roots):
+                try:
+                    for path in old.parent.iterdir():
+                        if not path.name.startswith(".") and _supported(path):
+                            yield path
+                except OSError:
+                    pass
+            for root in roots:
+                yield from self._walk(root, [], stop)
+
+        moved = 0
+        for path in candidates():
+            _checkpoint(stop)
+            if path == old:
+                continue
+            try:
+                info = path.stat()
+                if info.st_size not in sizes or not stat.S_ISREG(info.st_mode):
+                    continue
+                path = _canonical(path)
+                if self._rows("SELECT 1 FROM ignored WHERE path=?", (str(path),)):
+                    continue
+                if self._index(path, explicit=False, stop=stop, expected=expected) == "moved":
+                    moved += 1
+                    if moved == len(records):
+                        break
+            except (OSError, RuntimeError, BookError, ValueError):
+                continue
+        return moved
+
     def _index(
         self,
         path: Path,
@@ -531,12 +676,18 @@ class Library:
         explicit: bool,
         stop: threading.Event | None = None,
         defer_updates: bool = False,
+        added: float | None = None,
+        expected: dict[bytes, list[sqlite3.Row]] | None = None,
     ) -> str:
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or not _supported(path):
             raise BookError(f"Unsupported book file: {path.name}")
         key = (str(path),)
-        rows = self._rows("SELECT size, mtime, digest, missing FROM books WHERE path=?", key)
+        rows = self._rows(
+            "SELECT id, path, size, mtime, digest, missing FROM books WHERE path=?", key
+        )
+        if expected is not None and rows:
+            return ""  # Already in the library as a separate copy.
         signature = info.st_size, info.st_mtime_ns
         unchanged = bool(rows) and (rows[0]["size"], rows[0]["mtime"]) == signature
         if unchanged and meta is None:
@@ -549,8 +700,15 @@ class Library:
         # Only new or modified files need a content hash. A matching copy is a
         # separate item unless the original disappeared or was replaced.
         digest = rows[0]["digest"] if unchanged else _digest(path, stop)
+        if explicit and rows and digest != rows[0]["digest"]:
+            self._recover(rows, stop)
+            rows = self._rows("SELECT id FROM books WHERE path=?", key)
         moved = None
-        if not rows:
+        if expected is not None:
+            if not expected.get(digest):
+                return ""
+            moved = expected[digest][-1]
+        elif not rows:
             for row in self._rows(
                 "SELECT id, path, size, mtime FROM books WHERE digest=?", (digest,)
             ):
@@ -568,7 +726,9 @@ class Library:
         searchable = _fold(
             " ".join((meta.title, meta.author, meta.series, str(meta.number), str(path)))
         )
-        fields = (*key, *signature, digest, json.dumps(asdict(meta)), searchable, time.time())
+        if added is None:
+            added = time.time()
+        fields = (*key, *signature, digest, json.dumps(asdict(meta)), searchable, added)
 
         with self._lock, self._db:
             _checkpoint(stop)
@@ -586,6 +746,8 @@ class Library:
                     (*key, moved["id"], moved["path"], digest),
                 )
                 if not cursor.rowcount:
+                    if expected is not None:
+                        return ""  # Removed or already moved by a concurrent scan.
                     moved = None
             # Don't replace the row (and cascade-delete its annotations). Only the
             # importer-owned fields change, even if a position was just saved.
@@ -597,6 +759,8 @@ class Library:
                      metadata=excluded.metadata, searchable=excluded.searchable, missing=0""",
                 fields,
             )
+        if moved and expected is not None:
+            expected[digest].pop()
         return "moved" if moved else "updated" if rows else "added"
 
     def _walk(self, root: Path, errors: list[str], stop: threading.Event) -> Iterator[Path]:
@@ -610,14 +774,20 @@ class Library:
         artwork = IMAGES | {".svg"}
         for directory, dirs, files in os.walk(root, onerror=report):
             _checkpoint(stop)
-            dirs.sort()
+            # Match the picker. Dotfiles and cache directories often contain
+            # unrelated text. Explicitly picked hidden paths still work.
+            dirs[:] = sorted(name for name in dirs if not name.startswith("."))
             for name in sorted(files):
                 _checkpoint(stop)
+                if name.startswith("."):
+                    continue
                 path = Path(directory, name)
                 if path.suffix.lower() not in artwork and _supported(path):
                     yield path
 
-    def scan(self, paths: Iterable[Path] = ()) -> Scan:
+    def scan(
+        self, paths: Iterable[Path] = (), *, progress: Callable[[int, int], None] | None = None
+    ) -> Scan:
         """Import files and track folders, or rescan everything if no paths are given.
 
         Errors are per-file. Missing books are kept until explicitly pruned so a
@@ -630,7 +800,7 @@ class Library:
                 raise RuntimeError("Library is closed")
             self._scans.add(stop)
         try:
-            self._scan(paths, result, stop)
+            self._scan(paths, result, stop, progress)
         except _Cancelled:
             result.cancelled = True
         finally:
@@ -640,24 +810,38 @@ class Library:
                     self._db.close()
         return result
 
-    def _scan(self, paths: Iterable[Path], result: Scan, stop: threading.Event) -> None:
+    def _scan(
+        self,
+        paths: Iterable[Path],
+        result: Scan,
+        stop: threading.Event,
+        progress: Callable[[int, int], None] | None,
+    ) -> None:
         sources = [paths] if isinstance(paths, (str, Path)) else list(paths)
         rescan = not sources
         if rescan:
             sources = self.roots()
-        standalone = self._rows("SELECT path FROM books") if rescan else ()
+        standalone = self._rows("SELECT id, path, size, mtime, digest FROM books") if rescan else ()
         ignored = {Path(row["path"]) for row in self._rows("SELECT path FROM ignored")}
         seen: set[Path] = set()
         updates: list[tuple[Path, bool]] = []
+        added = time.time()
+        next_report = time.monotonic() + 0.2
 
         def visit(path: Path, *, explicit: bool = False, update: bool = False) -> None:
+            nonlocal next_report
             _checkpoint(stop)
+            if progress and time.monotonic() >= next_report:
+                progress(len(seen), result.added)
+                next_report = time.monotonic() + 0.2
             try:
                 path = _canonical(path)
                 if (not update and path in seen) or (not explicit and path in ignored):
                     return
                 seen.add(path)
-                change = self._index(path, explicit=explicit, stop=stop, defer_updates=not update)
+                change = self._index(
+                    path, explicit=explicit, stop=stop, defer_updates=not update, added=added
+                )
             except (BookError, OSError, ValueError, RuntimeError) as exc:
                 result.errors.append(f"{path}: {exc}")
                 return
@@ -686,11 +870,20 @@ class Library:
             except (OSError, RuntimeError) as exc:
                 result.errors.append(f"{source}: {exc}")
 
+        displaced: dict[Path, list[sqlite3.Row]] = {}
         for row in standalone:
             _checkpoint(stop)
             path = Path(row["path"])
-            if path not in seen and not _missing(path):
+            if path in seen:
+                continue
+            if not any(path.is_relative_to(root) for root in sources) and _vacated(
+                row, row["digest"], stop
+            ):
+                displaced.setdefault(path.parent, []).append(row)
+            if not _missing(path):
                 visit(path)
+        for records in displaced.values():
+            result.moved += self._recover(records, stop, siblings_only=True)
         # Check new names first. If a file moved and another book took its old
         # path, the original digest must still be available to identify the move.
         for path, explicit in updates:

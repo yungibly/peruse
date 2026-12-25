@@ -63,3 +63,27 @@ def test_useful_errors(tmp_path, args, error):
 def test_formats(tmp_path):
     text = call(tmp_path, "--formats")
     assert ".epub" in text and ".pdf" in text and "Calibre" in text
+
+
+def test_literal_tilde_and_format_discovery(tmp_path):
+    assert call(tmp_path, "--list", "~not_a_user_peruse") == ""
+    listing = call(tmp_path, "--formats")
+    assert " · found" in listing or " · not installed" in listing
+    assert ".htmlz" in listing and ".fbz" in listing
+
+
+def test_demo_does_not_displace_an_imported_collection(tmp_path):
+    from peruse.cli import resume
+    from peruse.shelf import DEMO
+
+    with Library(tmp_path / "shelf") as db:
+        demo = db.add(DEMO)
+        db.mark_opened(demo.id)
+        assert resume(db, DEMO) == DEMO.resolve()
+        path = tmp_path / "book.md"
+        path.write_text("# The hills", encoding="utf8")
+        book = db.add(path)
+        assert resume(db, DEMO) is None
+        db.mark_opened(book.id)
+        db.mark_opened(demo.id)
+        assert resume(db, DEMO) == path

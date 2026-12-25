@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import count
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -289,6 +291,101 @@ def test_rename_with_new_book_at_old_path(shelf, tmp_path, destination):
     assert replacement.meta.title == "Replacement"
     assert replacement.status == "new" and replacement.seconds == 0
     assert not shelf.annotations(replacement.id) and not shelf.shelves(replacement.id)
+
+
+@pytest.mark.parametrize("tracked", [True, False])
+@pytest.mark.parametrize("first", ["resume", "direct", "refresh"])
+def test_reused_filename_keeps_the_right_history_before_a_rescan(shelf, tmp_path, tracked, first):
+    path = book(tmp_path / "books" / "current.txt", "Original")
+    shelf.scan([path.parent if tracked else path])
+    original = shelf.find(path)
+    shelf.save(original.id, Position(2), 0.5, 20)
+    shelf.set_favorite(original.id, True)
+    shelf.set_shelf(original.id, "Remember")
+    note = shelf.annotate(original.id, "note", Position(2), note="An original thought")
+    destination = path.parent / "new" if tracked else path.parent
+    destination.mkdir(exist_ok=True)
+    renamed = path.rename(destination / "renamed.txt")
+    book(path, "New edition")
+    if first == "resume":
+        assert shelf.recent().path == renamed
+    elif first == "direct":
+        opened = shelf.add(path, Metadata("New edition"))
+        assert opened.id != original.id and not opened.opened
+    else:
+        shelf.scan()
+    found = shelf.resolve(original.id)
+    assert found.path == renamed and found.pos == Position(2)
+    assert found.favorite and found.seconds == 20 and found.meta.title == "Original"
+    assert shelf.annotations(found.id) == [note] and shelf.shelves(found.id) == ["Remember"]
+    replacement = shelf.add(path)
+    assert replacement.status == "new" and not replacement.favorite
+    assert not shelf.annotations(replacement.id) and not shelf.shelves(replacement.id)
+    assert shelf.recent().id == found.id and len(shelf.items()) == 2
+
+
+def test_changed_in_place_keeps_progress_and_skips_known_and_excluded_copies(shelf, tmp_path):
+    folder = tmp_path / "books"
+    original = book(folder / "current.txt", "Original")
+    copy = book(folder / "known.txt", "Original")
+    excluded = book(folder / "excluded.txt", "Original")
+    shelf.scan([folder])
+    item = shelf.find(original)
+    shelf.remove(shelf.find(excluded).id)
+    shelf.save(item.id, Position(1), 0.25)
+    book(original, "Edited in place")
+    assert shelf.recent().path == original
+    updated = shelf.add(original)
+    assert updated.id == item.id and updated.pos == Position(1)
+    assert updated.meta.title == "Edited in place"
+    assert not shelf.find(excluded) and not shelf.find(copy).opened
+    assert len(shelf.items()) == 2
+
+
+def test_resume_follows_a_rename_without_importing_nearby_books(shelf, tmp_path):
+    assert not shelf.has_sources()
+    item = shelf.add(book(tmp_path / "books" / "original.txt", "New book"))
+    assert shelf.has_sources() and not shelf.roots()
+    shelf.mark_opened(item.id)
+    other = book(item.path.parent / "other.txt", "Old book")
+    renamed = item.path.rename(item.path.parent / "renamed.txt")
+    assert shelf.recent().path == renamed and not shelf.find(other)
+    renamed.unlink()
+    assert shelf.recent() is None and shelf.get(item.id).missing
+    book(renamed, "New book")
+    assert shelf.recent().id == item.id and not shelf.get(item.id).missing
+
+
+def test_refresh_reconciles_loose_books_in_one_pass(shelf, tmp_path, monkeypatch):
+    folder = tmp_path / "books"
+    items = [shelf.add(book(folder / f"{i}.txt", f"Volume {i}")) for i in range(4)]
+    for i, item in enumerate(items):
+        item.path.rename(folder / f"new-{i}.txt")
+    book(folder / "other.txt", "Volume 5")
+    visited = []
+    iterdir = Path.iterdir
+
+    def record(path):
+        visited.append(path)
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", record)
+    assert shelf.scan() == Scan(moved=4)
+    assert visited == [folder] and len(shelf.items()) == 4
+    for i, item in enumerate(items):
+        assert shelf.get(item.id).path.name == f"new-{i}.txt"
+
+
+def test_import_progress_is_incremental(shelf, tmp_path, monkeypatch):
+    folder = tmp_path / "books"
+    for i in range(4):
+        book(folder / f"volume-{i}.txt", f"Volume {i}")
+    clock = SimpleNamespace(monotonic=count().__next__, time=library.time.time)
+    monkeypatch.setattr(library, "time", clock)
+    reports = []
+    result = shelf.scan([folder], progress=lambda n, added: reports.append((n, added)))
+    assert result == Scan(added=4)
+    assert reports == [(i, i) for i in range(4)]
 
 
 def test_missing_reappearance_and_prune(shelf, tmp_path):

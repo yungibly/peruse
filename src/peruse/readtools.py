@@ -15,14 +15,23 @@ from urllib.parse import urlsplit
 from .find import find
 from .layout import clean
 from .model import BookError, Position
-from .panels import Choice, Field, Panel
+from .panels import Choice, Excerpt, Field, Panel
 from .pictures import Picture
 from .reading import Link
 
 
+def location(r, pos):
+    if r.book.page:
+        return str(pos.section + 1)
+    if (r.book.start and pos < r.book.start) or (r.book.backmatter and pos >= r.book.backmatter):
+        return ""
+    return f"{round(100 * r.progress.fraction(pos))}%"
+
+
 class Results(Sequence[Choice]):
-    def __init__(self, hits, reader):
+    def __init__(self, hits, reader, query):
         self.hits, self.reader = hits, reader
+        self.query = query
 
     def __len__(self):
         return len(self.hits)
@@ -31,12 +40,10 @@ class Results(Sequence[Choice]):
         if isinstance(index, slice):
             return [self[i] for i in range(*index.indices(len(self)))]
         hit = self.hits[index]
-        right = (
-            f"p. {hit.pos.section + 1}"
-            if self.reader.book.page
-            else f"{round(100 * self.reader.progress.fraction(hit.pos))}%"
-        )
-        return Choice(hit.snippet, index, right=right)
+        right = location(self.reader, hit.pos)
+        if self.reader.book.page:
+            right = "p. " + right
+        return Choice(hit.snippet, index, right=right, hit=hit.highlight)
 
 
 class ReadTools:
@@ -45,6 +52,7 @@ class ReadTools:
         self.stop = threading.Event()
         self.pattern = False
         self.pending = False
+        self.last_mark = None
 
     @property
     def r(self):
@@ -82,14 +90,32 @@ class ReadTools:
             Choice(
                 e.title,
                 e.pos,
-                right=str(e.pos.section + 1)
-                if r.book.page
-                else f"{int(r.progress.fraction(e.pos) * 100)}%",
+                right=location(r, e.pos),
                 level=e.depth,
             )
             for e in r.toc
         ]
-        self.app.present(Panel("Contents", "toc", select, options, index=r.chapter_at(r.pos)))
+
+        def preview(pos):
+            blocks = r.book.sections[pos.section].blocks
+            paragraphs = []
+            for b in blocks[pos.block : pos.block + 10]:
+                if not b.kind.startswith("h") and b.kind not in {"image", "rule"}:
+                    paragraphs.append(b.text[:900].strip())
+                if sum(map(len, paragraphs)) > 500:
+                    break
+            return Excerpt(r.toc[r.chapter_at(pos)].title, "  ".join(paragraphs))
+
+        self.app.present(
+            Panel(
+                "Contents",
+                "toc",
+                select,
+                options,
+                index=r.chapter_at(r.pos),
+                preview=None if r.book.page else preview,
+            )
+        )
 
     def chapter(self, direction):
         r = self.r
@@ -106,6 +132,13 @@ class ReadTools:
     def go(self):
         r = self.r
         noun = "Page" if r.book.page else "Chapter"
+        chapters = [
+            e
+            for e in r.toc
+            if (not r.book.start or e.pos >= r.book.start)
+            and (not r.book.backmatter or e.pos < r.book.backmatter)
+        ] or r.toc
+        count = len(r.book.sections) if r.book.page else len(chapters)
 
         def seek(value):
             value = value.strip()
@@ -120,25 +153,38 @@ class ReadTools:
                     pos = r.progress.position(ratio)
                 else:
                     n = int(value)
-                    if n < 1 or n > (len(r.book.sections) if r.book.page else len(r.toc)):
+                    if n < 1 or n > count:
                         raise ValueError
-                    pos = Position(n - 1) if r.book.page else r.toc[n - 1].pos
+                    pos = Position(n - 1) if r.book.page else chapters[n - 1].pos
                 r.move_to(pos, True)
             except ValueError:
-                self.app.say(f"Use a valid {noun.lower()} number or percentage")
+                prompt()
+                self.app.say(f"Enter a valid {noun.lower()} (1–{count}) or 0–100%")
 
-        count = len(r.book.sections) if r.book.page else len(r.toc)
-        self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
+        def prompt():
+            self.app.prompt("Go to", seek, placeholder=f"{noun} 1–{count} or 25%", verb="go")
 
-    def search(self):
+        prompt()
+
+    def search(self, initial=""):
+        def preview(i):
+            r = self.r
+            hit = p.entries.hits[i]
+            pos = hit.pos
+            excerpt, start = hit.context(r.book, 220, 450)
+            end = pos.offset + hit.length
+            title = r.toc[r.chapter_at(pos)].title
+            return Excerpt(title, excerpt[:1100], (pos.offset - start, end - start))
+
         p = Panel(
             "Find in book",
             "search",
             self.found,
             filtered=False,
-            field=Field(),
+            field=Field(initial),
             message="Type to search across all chapters.",
             placeholder="Search",
+            preview=preview,
             footer=[("Enter", "go"), ("↑ ↓", "select"), ("Ctrl+R", "regex"), ("Esc", "back")],
         )
         self.app.present(p)
@@ -149,11 +195,18 @@ class ReadTools:
         self.stop.set()
         self.stop = stop = threading.Event()
         query = p.field.value.strip()
+        p.first = None
         p.entries, p.index, p.selected = [], 0, 0
         p.title = "Find by expression" if self.pattern else "Find in book"
+        p.footer[2] = ("Ctrl+R", "plain text" if self.pattern else "regex")
+        p.placeholder = "Regular expression" if self.pattern else "Search"
         p.message = "Searching…" if query else "Type to search across all chapters."
         self.pending = bool(query)
         if not query:
+            if r.results:
+                p.placeholder = f"New search or revisit “{r.query}”"
+                p.entries = Results(r.results, r, r.query)
+                p.index = max(0, r.result)
             return
 
         async def run():
@@ -185,10 +238,9 @@ class ReadTools:
             if stop.is_set() or self.app.panel is not p:
                 return
             self.pending = False
-            p.entries = Results(results, r)
+            p.entries = Results(results, r, query)
             p.message = "No matches"
             p.index = results.nearest(r.pos)
-            r.results, r.query, r.result = results, query, -1
             if p.selected:
                 self.found(p.current())
 
@@ -201,6 +253,10 @@ class ReadTools:
         if i is None:
             return
         r = self.r
+        if self.app.panel and self.app.panel.tag == "search":
+            shown = self.app.panel.entries
+            r.results, r.query = shown.hits, shown.query
+            self.stop.set()
         r.result = i % len(r.results)
         hit = r.results[r.result]
         start = r.layout.move(hit.pos, -min(3, r.height // 4))
@@ -213,6 +269,7 @@ class ReadTools:
             start = hit.pos
         r.move_to(start, True, text=True)
         r.match = hit.pos, hit.length
+        r.match_end = hit.end
         self.app.panel = None
         self.app.say(f"{r.result + 1} of {len(r.results)}   n next   N previous")
 
@@ -231,12 +288,23 @@ class ReadTools:
         if link.image:
             r.picture = Picture(r.pos.section, link.href)
         elif note := r.book.notes.get(link.href):
+            reference = None
+            if pos := link.source:
+                text = r.layout.block(pos).text
+                left = max(0, pos.offset - 1200)
+                start = pos.offset - left
+                reference = Excerpt(
+                    r.toc[r.chapter_at(pos)].title,
+                    text[left : pos.offset + 450],
+                    (start, start + len(link.label)),
+                )
             self.app.present(
                 Panel(
                     "Footnote",
                     "footnote",
                     body=note,
                     placeholder=link.href,
+                    reference=reference,
                     footer=[("Esc", "back"), ("↑ ↓", "scroll")],
                 )
             )
@@ -304,16 +372,9 @@ class ReadTools:
         r = self.r
         pos, text = r.quote()
         if r.match and r.select is None:
-            hit, length = r.match
-            # A long phrase may span several display rows.
-            block = r.layout.block(hit)
-            if (
-                hit.section != pos.section
-                or hit.block != pos.block
-                or not pos.offset <= hit.offset
-                or pos.offset + len(text) < hit.offset + length
-            ):
-                pos, text = hit, clean(block.text[hit.offset : hit.offset + length])
+            hit = r.results[r.result]
+            pos = hit.pos
+            text, _ = hit.context(r.book)
         if kind == "bookmark":
             pos = r.match[0] if r.match else r.pos
             existing = next((a for a in r.marks if a.kind == kind and a.pos == pos), None)
@@ -326,7 +387,10 @@ class ReadTools:
         def save(note=""):
             if kind == "note" and not note.strip():
                 return
-            self.db.annotate(r.item.id, kind, pos, text, note, r.toc[r.chapter_at(pos)].title)
+            mark = self.db.annotate(
+                r.item.id, kind, pos, text, note, r.toc[r.chapter_at(pos)].title
+            )
+            self.last_mark = mark.id
             self._reload_marks()
             r.anchor = r.select = None
             self.app.say(f"{kind.capitalize()} saved   B to view")
@@ -336,7 +400,7 @@ class ReadTools:
         else:
             save()
 
-    def marks(self, all_books=False, index=0, replace=False):
+    def marks(self, all_books=False, index=None, replace=False):
         book_id = None if all_books else self.r.item.id
         marks = self.db.annotations(book_id)
         books = {item.id: item for item in self.db.items()} if all_books else {book_id: self.r.item}
@@ -348,25 +412,55 @@ class ReadTools:
                 self.r.move_to(a.pos, True)
                 self.app.panel = None
             else:
-                self.app.open(books[a.book_id].path, a.pos)
+                if item := books.get(a.book_id):
+                    self.app.shelf.open(item, a.pos)
+                else:
+                    self.app.say("Book removed from the library")
 
         entries = [
             Choice(
                 a.note or a.text or a.chapter,
                 a,
-                books[a.book_id].meta.title if all_books else a.chapter,
+                books[a.book_id].meta.title if all_books else "",
                 a.kind.capitalize(),
                 f"{a.chapter} {a.text}",
             )
             for a in marks
             if a.book_id in books
         ]
+
+        if index is None:
+            index = next((i for i, e in enumerate(entries) if e.value.id == self.last_mark), 0)
+            self.last_mark = None
+
+        def preview(a):
+            if self.r and a.book_id == self.r.item.id and not self.r.book.page:
+                pos = self.r.layout.clamp(a.pos)
+                block = self.r.layout.block(pos)
+                if a.text and block.text[a.pos.offset :].startswith(a.text):
+                    left = max(0, a.pos.offset - 180)
+                    begin = a.pos.offset - left
+                    text = block.text[left : left + 900]
+                    # A bookmark can already quote a complete paragraph in
+                    # the list. Include its surroundings in the preview.
+                    if not a.note and text == a.text:
+                        blocks = self.r.book.sections[pos.section].blocks
+                        if pos.block and not left:
+                            lead = blocks[pos.block - 1].text[-180:].strip() + "\n"
+                            begin += len(lead)
+                            text = lead + text
+                        if pos.block + 1 < len(blocks) and blocks[pos.block + 1].kind == "p":
+                            text += "\n" + blocks[pos.block + 1].text[:240]
+                    return Excerpt(a.chapter, text, (begin, begin + len(a.text)))
+            return Excerpt(a.chapter, a.text[:1200])
+
         panel = Panel(
             "All marks" if all_books else "Bookmarks & notes",
             "marks",
             choose,
             entries,
             index=index,
+            preview=preview,
             message="No marks yet. Press b to bookmark or v to select a passage.",
             footer=[
                 ("Enter", "go"),
