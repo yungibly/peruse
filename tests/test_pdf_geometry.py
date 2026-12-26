@@ -128,6 +128,56 @@ def test_display_title_is_recognized_on_sparse_opening_page(tmp_path):
         book.close()
 
 
+def test_short_unoutlined_pdf_labels_pages_from_prominent_headings(tmp_path, monkeypatch):
+    path = tmp_path / "dispatch.pdf"
+    with pymupdf.open() as doc:
+        for i, title in enumerate(("The old pier", "The turning tide", "", "Storm watch", "")):
+            page = doc.new_page(width=400, height=600)
+            if i == 2:
+                continue
+            page.insert_text((30, 30), f"Dispatch {i + 1}", fontsize=16)
+            if title:
+                page.insert_text((30, 85), title, fontsize=22)
+            page.insert_text((30, 145), "At the far end of the pier, a bell rang in the fog.")
+            if not title:
+                page.insert_text((30, 400), "An oversized caption", fontsize=22)
+        doc.save(path)
+
+    calls = []
+    original = pymupdf.Page.get_text
+
+    def tracked(page, *args, **kwargs):
+        calls.append(page.number)
+        return original(page, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", tracked)
+    book = open_book(path)
+    try:
+        expected = ["The old pier", "The turning tide", "Page 3", "Storm watch", "Page 5"]
+        assert [e.title for e in book.toc] == expected
+        assert [e.pos for e in book.toc] == [Position(i) for i in range(5)]
+        assert [s.title for s in book.sections] == expected
+        assert not book.sections[0].blocks[0].text.startswith("Dispatch")
+        assert max(calls.count(i) for i in range(5)) <= 2
+    finally:
+        book.close()
+
+
+def test_larger_unoutlined_pdf_stays_lazy(tmp_path, monkeypatch):
+    path = tmp_path / "long.pdf"
+    with pymupdf.open() as doc:
+        for i in range(30):
+            doc.new_page().insert_text((50, 130), f"Day {i + 1}", fontsize=20)
+        doc.save(path)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", lambda *a, **k: pytest.fail("eager text load"))
+    book = open_book(path)
+    try:
+        assert len(book.toc) == 30 and book.toc[-1].pos == Position(29)
+    finally:
+        book.close()
+
+
 def test_alignment_and_column_order_preserve_positions(tmp_path):
     path = tmp_path / "tables.pdf"
     with pymupdf.open() as doc:

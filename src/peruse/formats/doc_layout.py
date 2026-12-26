@@ -33,6 +33,7 @@ from .doc_geometry import Glyphs, PageText, line_glyphs, normalized
 
 # MuPDF uses process-wide state. Include metadata and close in the critical section.
 _LOCK = RLock()
+_SAMPLE_PAGES = 8
 _FLAGS = mupdf.TEXTFLAGS_DICT & ~(
     mupdf.TEXT_PRESERVE_IMAGES | mupdf.TEXT_PRESERVE_LIGATURES | mupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
 )
@@ -181,21 +182,39 @@ def _body_size(lines: list[_Line]) -> float:
     return counts.most_common(1)[0][0] if counts else 11
 
 
-def _running(doc: mupdf.Document) -> set[tuple[str, str]]:
-    """Compare a bounded sample, including alternating verso/recto headings."""
+def _running(doc: mupdf.Document, headings: dict[int, str] | None = None) -> set[tuple[str, str]]:
+    """Find running headers and, for short unoutlined PDFs, likely page titles."""
     counts = Counter()
-    for i in range(min(doc.page_count, 8)):
-        with suppress(ValueError, RuntimeError):
+    candidates = []
+    for i in range(min(doc.page_count, _SAMPLE_PAGES)):
+        with suppress(ValueError, RuntimeError, OverflowError):
             page = doc[i]
             height = page.cropbox.height
+            lines = _lines(page)
             counts.update(
                 {
                     line.signature(height)
-                    for line in _lines(page)
+                    for line in lines
                     if line.margin(height) and len(line.text) < 110
                 }
             )
-    return {key for key, n in counts.items() if n >= 3}
+            if headings is not None:
+                size = _body_size(lines)
+                for line in sorted(lines, key=lambda line: (line.y0, line.x0)):
+                    if line.y0 > height / 3:
+                        break
+                    if line.size < 1.22 * size or len(line.text) > 100:
+                        continue
+                    title = label(line.text)
+                    if any(c.isalpha() for c in title) and not _PAGE_NO.fullmatch(title):
+                        candidates.append((i, title, line.signature(height)))
+    repeated = {key for key, n in counts.items() if n >= 3}
+    if headings is not None:
+        names = Counter(title.casefold() for _, title, _ in candidates)
+        for i, title, signature in candidates:
+            if signature not in repeated and names[title.casefold()] == 1:
+                headings.setdefault(i, title)
+    return repeated
 
 
 def _table_rows(lines: list[_Line]) -> list[_Line]:
@@ -530,8 +549,17 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
             targets = {}
             notes = {}
             repeated = None
-
             physical = not mobi and path.suffix.casefold() in {".pdf", ".xps", ".oxps"}
+            # Use the existing header sample only when it can cover the whole
+            # document. Keep real outlines and lazy loading for larger books.
+            if (
+                not toc
+                and not mobi
+                and path.suffix.casefold() == ".pdf"
+                and 1 < count <= _SAMPLE_PAGES
+            ):
+                repeated = _running(doc, headings)
+                toc = [Entry(headings.get(i, f"Page {i + 1}"), Position(i)) for i in range(count)]
 
             def extract(
                 p: mupdf.Page, index: int, section: Section, layout: list[Glyphs] | None = None
