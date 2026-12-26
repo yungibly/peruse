@@ -581,7 +581,7 @@ class ReadTools:
                 "Dictionary", query, initial, placeholder="Look up a word", verb="look up"
             )
 
-    def background(self, title, command, raster=None):
+    def background(self, title, command, raster=None, finish=None):
         self.app.message(title, "Working…")
         p = self.app.panel
 
@@ -617,9 +617,13 @@ class ReadTools:
                         except ProcessLookupError:
                             pass
                     await asyncio.gather(task, return_exceptions=True)
+                if self.app.panel is not p or not self.app.running:
+                    return
                 if raster and proc.returncode:
                     raise BookError("Tesseract could not read this page. Check its language data.")
-                if raster:
+                if finish:
+                    finish(p, output)
+                elif raster:
                     p.body = (
                         "\n\n".join(clean(b) for b in output.split("\n\n")).strip()
                         or "No text found."
@@ -637,20 +641,78 @@ class ReadTools:
 
         self.app.run_task(run())
 
-    def recognize(self):
-        if not shutil.which("tesseract"):
-            self.app.message("Scan to text", "Install Tesseract OCR to recognize scanned pages.")
-            return
+    def recognize(self, *, read=False):
+        import base64
+
+        from .layout import Layout
+        from .ocr import attach, parse, recognized
+
         r = self.r
         picture = r.picture or Picture(r.pos.section)
         if not picture.key and not r.book.page:
             self.app.say("Open a picture or a scanned page first")
             return
 
-        def recognize():
-            image = r.book.image(picture.key) if picture.key else r.book.page(picture.index, 1800)
+        index = picture.index
+        cached = recognized(r.book, index) if not picture.key else None
+        scanned = not picture.key and r.layout.scan(Position(index))
+
+        def read_text():
+            self.app.dismiss()
+            r.hide_picture()
+            r.move_to(Position(index), text=True)
+            self.app.suggest([("p", "page"), ("/", "find"), ("v", "select")])
+
+        def search():
+            self.app.dismiss()
+            self.search()
+
+        def show(panel, scan):
+            if not scan.blocks:
+                panel.body = "No text found."
+                return
+            # Keep a publisher's existing layer and inline images intact.
+            if scanned:
+                attach(r.book, index, scan)
+                old = r.layout
+                r.layout = Layout(r.book, old.width, old.compact, verse_margin=old.verse_margin)
+                r._clear_pages()
+                r.set_marks(r.marks)
+                r.results, r.query, r.result = [], "", -1
+                r.match = r.match_end = None
+            if read and (cached or scanned):
+                read_text()
+                return
+            panel.body = scan.text
+
+            def copy_page():
+                encoded = base64.b64encode(panel.body.encode()).decode()
+                self.app.output += "\033]52;c;" + encoded + "\a"
+                self.app.say("Sent page text to terminal clipboard")
+
+            panel.actions = {"y": copy_page}
+            panel.footer = [("y", "copy"), ("Esc", "back")]
+            if cached or scanned:
+                panel.actions.update({"enter": read_text, "p": read_text, "/": search})
+                panel.footer[:0] = [("Enter", "read"), ("/", "find")]
+
+        if cached:
+            self.app.message("Recognized text", cached.text)
+            show(self.app.panel, cached)
+            return
+        if not shutil.which("tesseract"):
+            self.app.message("Scan to text", "Install Tesseract OCR to recognize scanned pages.")
+            return
+
+        def raster():
+            image = r.book.image(picture.key) if picture.key else r.book.page(index, 1800)
             buf = io.BytesIO()
             image.save(buf, format="PNG")
             return buf.getvalue()
 
-        self.background("Recognized text", ["tesseract", "stdin", "stdout"], recognize)
+        self.background(
+            "Recognized text",
+            ["tesseract", "stdin", "stdout", "tsv"],
+            raster,
+            lambda panel, output: show(panel, parse(output, index)),
+        )

@@ -11,6 +11,7 @@ from .covers import Covers
 from .layout import clean
 from .library import Item, natural
 from .model import Position
+from .ocr import recognized
 from .panels import Choice, Field, Panel
 from .shelfviews import (
     BookChoice,
@@ -113,6 +114,9 @@ class Shelf:
     def excerpt(reader) -> tuple[str, str] | None:
         """Keep a few lines at the saved position without loading another page."""
         pos, book = reader.resume_pos, reader.book
+        if recognized(book, pos.section):
+            # Recognition is local to this open book. Never write it to the shelf.
+            return None
         if isinstance(book.sections, (list, tuple)):
             blocks = book.sections[pos.section].blocks
             for i in range(pos.block, min(len(blocks), pos.block + 6)):
