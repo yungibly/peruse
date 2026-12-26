@@ -943,13 +943,15 @@ class Shelf:
             Choice("Read again", lambda: self.again(r)),
             Choice("Stay here", self.app.dismiss),
         ]
+
+        def visit(pos):
+            r.move_to(pos, True)
+            self.app.dismiss()
+
+        if r.book.illustrations and r.pos < r.book.illustrations:
+            options.insert(1, Choice("View illustrations", lambda: visit(r.book.illustrations)))
         if r.book.backmatter and r.pos < r.book.backmatter:
-
-            def license_text():
-                r.move_to(r.book.backmatter, True)
-                self.app.dismiss()
-
-            options.append(Choice("Read license", license_text))
+            options.append(Choice("Read license", lambda: visit(r.book.backmatter)))
         if r.item.meta.series:
             series = [
                 b for b in self.db.items(sort="series") if b.meta.series == r.item.meta.series

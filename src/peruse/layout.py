@@ -232,7 +232,10 @@ class Layout:
             # When a caption moves to the back of a book, saved places in
             # the surrounding text must keep their original block numbers.
             here = Position(s, b)
-            return self._adjacent(here, 1) or self._adjacent(here, -1) or here
+            following = self._adjacent(here, 1)
+            if not following or (self.book.backmatter and here < self.book.backmatter <= following):
+                return self._adjacent(here, -1) or here
+            return following
         return Position(s, b, min(max(0, pos.offset), len(blocks[b].text) if blocks else 0))
 
     def block(self, pos: Position) -> Block:
@@ -276,6 +279,15 @@ class Layout:
             return 1 if self.compact or self.book.page else 2
         first, second = self.block(before).kind, self.block(after).kind
         if first == "image" and second == "caption":
+            return 0
+        # A removed plate can interrupt a single sentence. Keep the source
+        # blocks for highlights, without inserting a paragraph break between them.
+        if (
+            first == second == "p"
+            and after.block > before.block + 1
+            and self.block(before).text[-1:].isalnum()
+            and self.block(after).text[:1].islower()
+        ):
             return 0
         if first == second == "verse":
             return int("\n" in self.block(before).text)
@@ -359,6 +371,9 @@ class Layout:
             next(stream, None)
         result = None
         space = height
+        boundary = self.book.backmatter
+        if not boundary or pos <= boundary:
+            boundary = self.book.illustrations
         for row in stream:
             if row is None:
                 if result is not None:
@@ -366,7 +381,7 @@ class Layout:
                 continue
             if self.scan(row.pos):
                 return result or row.pos
-            if self.book.backmatter and row.pos < self.book.backmatter < pos and result is not None:
+            if boundary and row.pos < boundary < pos and result is not None:
                 break
             space -= 1
             if thumbnails and not row.pos.offset and self.block(row.pos).image:
@@ -382,9 +397,19 @@ class Layout:
             result = row.pos
         return result or pos
 
-    def end(self, height: int, thumbnails: int = 0, *, include_backmatter=False) -> Position:
-        if self.book.backmatter and not include_backmatter:
-            start = self.backfill(self.book.backmatter, height, thumbnails)
+    def end(
+        self,
+        height: int,
+        thumbnails: int = 0,
+        *,
+        include_backmatter=False,
+        include_illustrations=False,
+    ) -> Position:
+        boundary = self.book.backmatter
+        if self.book.illustrations and not include_illustrations:
+            boundary = self.book.illustrations
+        if boundary and not include_backmatter:
+            start = self.backfill(boundary, height, thumbnails)
         else:
             final = self.clamp(Position(len(self.book.sections), 1 << 30, 1 << 30))
             start = self.backfill(final, height, thumbnails, include=True)
@@ -451,10 +476,13 @@ class Layout:
         # A jump can land in the middle of a wrapped line. The preceding
         # page ends before that line but must return to the exact jump target.
         boundary = self.move(stop, 0) if stop is not None else None
+        end = self.book.backmatter
+        if self.book.illustrations and pos < self.book.illustrations:
+            end = self.book.illustrations
         for row in self._walk(pos, 1):
             if row and boundary is not None and row.pos >= boundary:
                 return Leaf(rows, stop)
-            if row and self.book.backmatter and pos < self.book.backmatter <= row.pos:
+            if row and end and pos < end <= row.pos:
                 return Leaf(rows, None)
             if len(rows) >= height:
                 if row is None:

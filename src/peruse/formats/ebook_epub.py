@@ -237,18 +237,38 @@ def _index_illustrations(book: Book) -> None:
     if section < 0:
         return
     blocks = book.sections[section].blocks
-    start = end.block or len(blocks)
+    start = stop = end.block or len(blocks)
     plates = []
     while start and blocks[start - 1].kind in {"image", "caption", "rule"}:
         start -= 1
         if blocks[start].image:
             plates.append(Position(section, start))
     # A pair of diagrams or an already indexed gallery needs no new entry.
-    nearby = Position(section, max(0, start - 1))
-    if len(plates) < 3 or any(nearby <= e.pos < end for e in book.toc):
+    if len(plates) < 3:
         return
-    book.toc.append(Entry("Illustrations", plates[-1]))
-    book.toc.sort(key=lambda e: e.pos)
+    nearby = Position(section, max(0, start - 1))
+    first = plates[-1]
+    if not any(nearby <= e.pos < end for e in book.toc):
+        book.toc.append(Entry("Illustrations", first))
+        book.toc.sort(key=lambda e: e.pos)
+
+    # Only separate an unmistakable appendix. Keep picture books, uncaptioned
+    # sequences and individually indexed scenes in the regular reading order.
+    if (
+        not start
+        or blocks[start - 1].kind not in {"p", "quote", "verse"}
+        or (book.start and nearby < book.start)
+        or any(b.kind != "rule" for b in blocks[start : first.block])
+        or sum(b.kind == "caption" for b in blocks[start:stop]) < 2
+        or any(first < e.pos < end for e in book.toc)
+    ):
+        return
+    book.illustrations = Position(section, start)
+    # Printed dividers between plates can otherwise occupy a page by
+    # themselves. Keep the original block numbers for links and saved places.
+    for i in range(start, stop):
+        if blocks[i].kind == "rule":
+            blocks[i] = Block("", "placeholder")
 
 
 def _collect_captions(flow: Flow) -> None:

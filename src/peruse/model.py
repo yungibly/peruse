@@ -109,3 +109,4 @@ class Book:
     # Map a half-open range within a section to the page, or a point back to text.
     page_boxes: Callable[[Position, Position], list[PageRect]] | None = None
     page_point: Callable[[int, float, float], Position | None] | None = None
+    illustrations: Position | None = None  # start of an optional run of closing plates
