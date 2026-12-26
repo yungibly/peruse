@@ -486,7 +486,9 @@ def _illustrations(page: mupdf.Page, index: int) -> tuple[list[_Line], bool, tup
     return ([] if scan else figures), scan, tuple(regions)
 
 
-def _paper(page: mupdf.Page, lines: list[_Line], figures: tuple[PageRect, ...]) -> PageInfo:
+def _paper(
+    page: mupdf.Page, lines: list[_Line], figures: tuple[PageRect, ...], printed: list[_Line]
+) -> PageInfo:
     """Measure the physical page using the same text that survived header removal."""
     bounds, rotation = page.rect, page.rotation_matrix
     size = _body_size(lines)
@@ -507,8 +509,18 @@ def _paper(page: mupdf.Page, lines: list[_Line], figures: tuple[PageRect, ...]) 
             box = mupdf.Rect(line.x0, line.y0, line.x1, line.y1) * rotation
             if not (box := box & bounds).is_empty:
                 headings.append(normalized(box, bounds))
+    folios = []
+    for line in printed:
+        if _PAGE_NO.fullmatch(line.text) and line not in lines:
+            box = mupdf.Rect(line.x0, line.y0, line.x1, line.y1) * rotation & bounds
+            if not box.is_empty and box.y0 > bounds.height * 0.78:
+                folios.append(normalized(box, bounds))
     return PageInfo(
-        size / bounds.width, tuple(headings), figures, sum(len(line.text) for line in lines)
+        size / bounds.width,
+        tuple(headings),
+        figures,
+        sum(len(line.text) for line in lines),
+        tuple(folios),
     )
 
 
@@ -590,7 +602,7 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                     prose = lines
                 if prose and text.count("\ufffd") <= len(text) * 0.25:
                     if physical and not locating:
-                        section.paper = _paper(p, prose, regions)
+                        section.paper = _paper(p, prose, regions, lines)
                     section.blocks = _reflow(
                         prose + figures, width, height, index, notes, targets, layout
                     )

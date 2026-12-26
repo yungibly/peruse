@@ -47,7 +47,7 @@ async def test_page_reflow_and_marks(app, tmp_path):
     start = r.pos
     assert "The Night Ferry" in app.draw(84, 24).text()
     note = keys(app, "enter")
-    assert "Our school" in note and "teaching my brother" in note
+    assert "Our school" in note and "teaching my brother" in " ".join(note.split())
     keys(app, "escape", " ")
     next_page = r.pos
     assert next_page > start
@@ -72,7 +72,7 @@ async def test_page_reflow_and_marks(app, tmp_path):
     app.save()
     assert app.db.recent().pos == r.pos
     assert app.db.setting("spread")
-    assert app.db.setting("width") == 70
+    assert app.db.setting("width") == 76
 
 
 async def test_typeahead_search_and_jump(app, tmp_path):
@@ -244,7 +244,7 @@ async def test_justification_never_changes_source_or_copy(app, tmp_path):
     r = app.reader
     raw = r.rows[1].text
     assert r.quote()[1] == raw
-    assert len(app.draw(84, 24).text().splitlines()[3].strip()) == 68
+    assert len(app.draw(84, 24).text().splitlines()[3].strip()) == 74
 
 
 async def test_selection_survives_resize_in_source_coordinates(app, tmp_path):
@@ -353,13 +353,19 @@ async def test_search_returns_to_original_pdf_zoom(app, tmp_path, monkeypatch, p
         keys(app, "p")
     keys(app, "w", "/", *"Last")
     await settle(app)
-    assert "Tab page" not in app.draw(80, 24).text()
+    preview = app.draw(80, 24)
+    if protocol != "ansi":
+        assert preview.graphics and "Tab list" in preview.text()
+    else:
+        assert "Tab page" not in preview.text()
     keys(app, "enter")
-    assert app.reader.picture is None and app.reader.pos.section == 1
+    assert (app.reader.picture is None) == (protocol == "ansi")
+    assert app.reader.pos.section == 1 and app.reader.match
     keys(app, "u")
     assert app.reader.picture.fits_width and app.reader.pos.section == 0
     keys(app, "U")
-    assert app.reader.picture is None and app.reader.pos.section == 1
+    assert (app.reader.picture is None) == (protocol == "ansi")
+    assert app.reader.pos.section == 1 and app.reader.match
 
 
 async def test_go_bar_is_clickable_and_undoable(app):

@@ -215,6 +215,7 @@ class Choice:
     keywords: str = ""
     level: int = 0
     hit: tuple[int, int] | None = None
+    chapter: int | None = None
 
     def draw_label(self, out, y, x, space, focus):
         if not self.hit:
@@ -306,10 +307,19 @@ class Panel:
     def options(self) -> Sequence[Choice]:
         if self.filtered and self.field and self.field.value.strip():
             q = self.field.value
+            if (
+                self.tag == "toc"
+                and (n := re.fullmatch(r"(?:chapter\s*)?(\d{1,8})", q.strip(), re.IGNORECASE))
+                and any(e.chapter is not None for e in self.entries)
+            ):
+                return [e for e in self.entries if e.chapter == int(n[1])]
             options = [
                 e
                 for e in self.entries
-                if matches(q, f"{e.label} {e.detail} {e.keywords} {e.right}")
+                if matches(
+                    q,
+                    f"{e.label} {e.detail} {e.keywords} {'' if self.tag == 'toc' and e.right.endswith('%') else e.right}",
+                )
             ]
             if self.tag == "commands":
                 # "note" should find Add note before notes and footnote.
@@ -456,7 +466,7 @@ class Panel:
                     footer = [("Tab", "actions"), ("Esc", "clear")]
         hints(out, left, width, footer, bottom)
 
-    def find_bar(self, out: Screen, measure: int):
+    def find_bar(self, out: Screen, measure: int, *, native=False):
         """Edit a query on the page. Tab switches to the complete result list."""
         width = min(max(48, measure), out.w - 4)
         left = (out.w - width) // 2
@@ -468,7 +478,16 @@ class Panel:
         out.targets.clear()
         y = out.h - 1
         out.clear_row(y)
-        if count:
+        if native:
+            # Match the one-row page indicator. Changing the field mustn't
+            # rescale the page or delete an overlapping Kitty placement.
+            status = self.message if typed else "Esc back"
+            if count:
+                status = f"{self.index + 1} / {count}"
+                if width >= 46:
+                    status = f"{self.entries[self.index].right}   {status}   Tab list"
+            status = cut(status, max(1, width - 14), "…")
+        elif count:
             hints(
                 out,
                 left,
@@ -494,7 +513,7 @@ class Panel:
             out.clear_row(y)
         else:
             status = " ".join(self.footer[2]) + "   Esc back" if width >= 48 else ""
-        if count or typed:
+        if not native and (count or typed):
             out.clear_row(y - 1)
         marker = "/ " if self.title == "Find in book" else ".* "
         start = out.put(y, left, marker, "bold accent", action=("key", "c-r"))
@@ -502,7 +521,9 @@ class Panel:
         self.field.draw(out, y, start, space, self.placeholder if count else self.title)
         if status:
             x = left + width - cells(status)
-            if count:
+            if native and not count:
+                out.put(y, x, status, "muted")
+            elif count:
                 out.put(y, x, status, "muted", action=("key", "tab"))
             else:
                 hints(out, x, cells(status), [self.footer[2], ("Esc", "back")])
@@ -525,7 +546,7 @@ class Editor:
 
     def __init__(self, panel: Panel, out: Screen, *, inline=False):
         self.panel = panel
-        # At the normal 68-cell measure, a selected line and its quote
+        # At the default measure, a selected line and its quote
         # marker fit without pushing the final word onto a line of its own.
         self.width = min(70, out.w - 4)
         self.gap = int(out.h >= 18)

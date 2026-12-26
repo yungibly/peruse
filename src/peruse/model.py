@@ -63,6 +63,7 @@ class PageInfo:
     headings: tuple[PageRect, ...] = ()
     figures: tuple[PageRect, ...] = ()
     chars: int = 0
+    folios: tuple[PageRect, ...] = ()
 
 
 @dataclass(slots=True)

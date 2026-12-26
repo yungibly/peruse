@@ -17,6 +17,17 @@ class PageView:
     def load(cls, state: dict):
         mode = state.get("mode")
         view = cls(mode if mode in ("text", "page") else "auto")
+        # 0.4 recorded its unmodified default as a whole-page view. Promote
+        # only untouched automatic pages; respect saved manual zoom and pan.
+        if (
+            mode == "auto"
+            and "adaptive" not in state
+            and state.get("zoom") == 1
+            and not state.get("width")
+            and not state.get("night")
+            and state.get("x") == state.get("y") == 0.5
+        ):
+            return view
         if type(state.get("index")) is int:
 
             def bounded(key, low, high, fallback):
@@ -31,6 +42,8 @@ class PageView:
                 y=bounded("y", 0, 1, 0.5),
                 fits_width=state.get("width") is True,
                 night=state.get("night") is True,
+                adaptive=state.get("adaptive") is True,
+                original=state.get("original") is True,
             )
         return view
 
@@ -38,15 +51,17 @@ class PageView:
         if picture and not picture.key:
             self.last = picture
 
-    def at(self, index: int) -> Picture:
+    def at(self, index: int, *, adaptive=False) -> Picture:
         old = self.last
         if not old:
-            return Picture(index)
+            return Picture(index, adaptive=adaptive, y=0 if adaptive else 0.5)
         if old.index == index:
             return replace(old)
-        page = Picture(index, night=old.night)
+        page = Picture(index, night=old.night, original=old.original)
         if old.fits_width:
             page.adjust("w")
+        elif old.adaptive:
+            page.adjust("W")
         elif old.zoom > 1:
             page.zoom, page.x, page.y = old.zoom, old.x, 0
         return page
@@ -56,6 +71,13 @@ class PageView:
         state = {"mode": self.mode}
         if p := self.last:
             state.update(
-                index=p.index, zoom=p.zoom, x=p.x, y=p.y, width=p.fits_width, night=p.night
+                index=p.index,
+                zoom=p.zoom,
+                x=p.x,
+                y=p.y,
+                width=p.fits_width,
+                night=p.night,
+                adaptive=p.adaptive,
+                original=p.original,
             )
         return state
