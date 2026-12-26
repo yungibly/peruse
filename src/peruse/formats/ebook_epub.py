@@ -252,14 +252,15 @@ def _index_illustrations(book: Book) -> None:
         book.toc.append(Entry("Illustrations", first))
         book.toc.sort(key=lambda e: e.pos)
 
-    # Only separate an unmistakable appendix. Keep picture books, uncaptioned
-    # sequences and individually indexed scenes in the regular reading order.
+    # Require a divider after the text and at least two captioned pictures.
+    # Keep picture books and individually indexed scenes in reading order.
     if (
         not start
         or blocks[start - 1].kind not in {"p", "quote", "verse"}
         or (book.start and nearby < book.start)
+        or start == first.block
         or any(b.kind != "rule" for b in blocks[start : first.block])
-        or sum(b.kind == "caption" for b in blocks[start:stop]) < 2
+        or sum(p.block + 1 < stop and blocks[p.block + 1].kind == "caption" for p in plates) < 2
         or any(first < e.pos < end for e in book.toc)
     ):
         return

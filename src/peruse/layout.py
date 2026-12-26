@@ -381,7 +381,7 @@ class Layout:
                 continue
             if self.scan(row.pos):
                 return result or row.pos
-            if boundary and row.pos < boundary < pos and result is not None:
+            if result and boundary and row.pos < boundary <= result:
                 break
             space -= 1
             if thumbnails and not row.pos.offset and self.block(row.pos).image:
@@ -395,6 +395,17 @@ class Layout:
                     return self.book.start
                 continue
             result = row.pos
+        # On a backwards turn through the plates, a caption can fit where
+        # its picture cannot. Start at the next whole figure if one fits.
+        if (
+            result
+            and self.book.illustrations
+            and result >= self.book.illustrations
+            and self.block(result).kind == "caption"
+        ):
+            following = self._adjacent(result, 1)
+            if following and following < pos and self.block(following).image:
+                return following
         return result or pos
 
     def end(

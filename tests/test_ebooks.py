@@ -666,6 +666,45 @@ def test_omitted_plates_remain_searchable_and_linked_outside_the_narrative(tmp_p
         book.close()
 
 
+def test_interrupted_sentence_preserves_search_selection_and_mark_offsets(tmp_path):
+    import threading
+
+    from peruse.find import find
+    from peruse.library import Annotation, Library
+    from peruse.reading import Preferences, Reading
+    from peruse.screen import Screen
+
+    path = tmp_path / "tides.epub"
+    book = _illustrated_epub(
+        path,
+        """<p>He invited them</p>
+        <div role="figure"><span id="img_scene"></span>
+          <div class="caption"><p>The gathering</p><p>Artist credit</p></div></div>
+        <p class="nind" id="here">to <em>read</em> aloud.</p>
+        <div role="figure"><span id="img_ending"></span>
+          <div class="caption"><p>The ending.</p></div></div>
+        <p>another paragraph.</p>""",
+    )
+    try:
+        before, after = Position(0, 2), Position(0, 5)
+        assert book.targets["text.xhtml#here"] == after
+        (hit,) = find(book, "them to read", False, threading.Event())
+        assert hit.pos == Position(0, 2, 11) and hit.end == Position(0, 5, 7)
+        assert book.sections[1].blocks[2].text == "The gathering\nArtist credit"
+        mark = Annotation(1, 1, "highlight", after, "to read", "", "", 0)
+        with Library(tmp_path / "data") as db:
+            r = Reading(book, db.add(path, book.meta), Preferences(), [mark])
+            r.draw(screen := Screen(80, 24))
+            assert r.marked[0, 5][0][0] == mark
+            lines = [s.strip() for s in screen.text().splitlines()]
+            i = lines.index("He invited them")
+            assert lines[i + 1 : i + 4] == ["• to read aloud.", "", "another paragraph."]
+            r.anchor, r.select = 1, 2
+            assert r.quote() == (before, "He invited them\nto read aloud.")
+    finally:
+        book.close()
+
+
 def test_real_art_alt_text_and_linked_captions_stay_in_place(tmp_path):
     book = _illustrated_epub(
         tmp_path / "tides.epub",
@@ -696,6 +735,9 @@ def test_real_art_alt_text_and_linked_captions_stay_in_place(tmp_path):
 
 @pytest.mark.parametrize("indexed", [False, True])
 def test_closing_illustrations_have_one_contents_entry_and_keep_their_captions(tmp_path, indexed):
+    from peruse.layout import Layout
+    from peruse.library_progress import Progress
+
     plates = "".join(
         f'<hr/><img id="plate{i}" src="art.png" alt="Plate {i}"/>'
         f'<table data-summary="Caption"><tr><td>Seascape {i}</td></tr></table>'
@@ -703,7 +745,7 @@ def test_closing_illustrations_have_one_contents_entry_and_keep_their_captions(t
     )
     book = _illustrated_epub(
         tmp_path / "tides.epub",
-        "<p>The last line.</p>" + plates,
+        "<p>The last line.</p>" + plates + "<hr/>",
         '<a href="text.xhtml#plate0">Engravings</a>' if indexed else "",
     )
     try:
@@ -713,8 +755,83 @@ def test_closing_illustrations_have_one_contents_entry_and_keep_their_captions(t
         assert entry.pos == book.targets["text.xhtml#plate0"] < book.backmatter
         caption = book.sections[0].blocks[entry.pos.block + 1]
         assert caption.kind == "caption" and caption.text == "Seascape 0"
+        layout = Layout(book, 40)
+        assert layout.clamp(book.illustrations) == entry.pos
+        assert Progress(book).position(1) == Position(0, 2, len("The last line."))
+        assert layout.end(24) == book.start
+        assert layout.backfill(entry.pos, 24) <= book.start
+        body = layout.page(book.start, 24)
+        assert body.after is None
+        assert [r.text for r in body.rows if r] == ["Chapter I.", "The last line."]
+        last = book.targets["text.xhtml#plate2"]
+        assert layout.clamp(Position(0, last.block + 2)) == Position(0, last.block + 1)
+        assert layout.end(7, thumbnails=3, include_illustrations=True) == last
+        for height, preview in [(6, 0), (7, 3), (24, 7)]:
+            pos, labels = entry.pos, []
+            while pos:
+                gallery = layout.page(pos, height, thumbnails=preview)
+                assert any(gallery.rows) and (not gallery.after or gallery.after > pos)
+                labels.extend(row.text for row in gallery.rows if row)
+                pos = gallery.after
+            assert labels == [f"{name} {i}" for i in range(3) for name in ["Plate", "Seascape"]]
     finally:
         book.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<hr/><img src="a"/><figcaption>Scene</figcaption>' * 3,
+        "<p>Story.</p><hr/>" + '<img src="a"/><figcaption>Scene</figcaption>' * 2,
+        "<p>Story.</p><hr/>" + '<img src="a"/>' * 3,
+        "<p>Story.</p>" + '<img src="a"/><figcaption>Scene</figcaption>' * 3,
+        "<p>Story.</p><hr/>" + '<img src="a"/><figcaption>Scene</figcaption>' * 3 + "<p>Fin.</p>",
+        "<p>Story.</p><hr/>" + '<img src="a"/>' * 3 + "<figcaption>Story</figcaption>" * 2,
+    ],
+)
+def test_picture_books_diagrams_and_inline_art_stay_with_the_text(tmp_path, body):
+    book = _illustrated_epub(tmp_path / "tides.epub", body)
+    try:
+        assert book.illustrations is None
+    finally:
+        book.close()
+
+
+@pytest.mark.asyncio
+async def test_finishing_offers_plates_and_license_independently(tmp_path):
+    import asyncio
+
+    from peruse.app import App
+    from peruse.library import Library
+
+    path = tmp_path / "tides.epub"
+    body = "<p>Last sentence.</p>" + (
+        '<hr/><img src="art.png" alt="Seascape"/><figcaption>The sea.</figcaption>' * 3
+    )
+    _illustrated_epub(path, body).close()
+    with Library(tmp_path / "data") as db:
+        app = App(db)
+        try:
+            app.start(path)
+            while app.jobs:
+                await asyncio.gather(*app.jobs)
+            assert "Last sentence." in app.draw(80, 24).text()
+            app.handle(" ")
+            menu = app.draw(80, 24).text()
+            assert "View illustrations" in menu and "Read license" in menu
+            app.handle("down")
+            app.handle("enter")
+            assert "The sea." in app.draw(80, 24).text()
+            assert app.reader.item.status == "finished"
+            app.handle("u")
+            assert "Last sentence." in app.draw(80, 24).text()
+            app.handle(" ")
+            assert "Read license" in app.draw(80, 24).text()
+            app.handle("end")
+            app.handle("enter")
+            assert "*** END OF THE PROJECT" in app.draw(80, 24).text()
+        finally:
+            await app.shutdown()
 
 
 @pytest.mark.parametrize("suffix", [".txt.xz", ".html.gz", ".md.bz2", ".mkdn"])
