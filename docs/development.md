@@ -24,15 +24,16 @@ cargo install --locked --git https://github.com/yungibly/tuipeek --rev ffa7b69dc
 uv run python docs/capture.py
 ```
 
-The [walkthrough](capture.py) creates a temporary library, reads the bundled story, follows a footnote, changes views, drags a passage, writes a note and searches across paragraphs. It tries different window sizes and color modes, opens a generated illustrated PDF without terminal brand information, follows a page link, checks all eight thumbnails, pans and turns a page at fit width, toggles night view, reopens the book and checks text fallback and clean exit. Look in `build/captures/` for the screenshots, or download the **terminal-screens** artifact from the **Terminal walkthrough** job in GitHub Actions.
+The [walkthrough](capture.py) creates a temporary library, reads the bundled story, follows a footnote, changes views, drags a passage, writes a note and searches across paragraphs. It tries different window sizes and color modes, opens a generated illustrated PDF without terminal brand information, follows a page link, checks all eight thumbnails, pans and turns a page at fit width, toggles night view, reopens the book and checks text fallback and clean exit. It also opens [a two-column story](press.py) on dark and light backgrounds, previews search hits on the printed page and saves a selection. Look in `build/captures/` for the screenshots, or download the **terminal-screens** artifact from the **Terminal walkthrough** job in GitHub Actions.
 
-Inspect the results at small and large sizes before updating the documentation. To refresh the four published frames, run `cp build/captures/{reading,library,footnote,search}.png docs/` in Bash.
+Inspect the results at small and large sizes before updating the documentation. To refresh the published frames, run `cp build/captures/{reading,library,footnote,search,pdf,covers,pages,paper,paper-search}.png docs/` in Bash.
 
 ## How it fits together
 
 - [The importers](../src/peruse/formats/) turn files into a [book](../src/peruse/model.py) with sections, styled blocks, links and positions. PDF, comic and other paged sources can load pages on demand. MuPDF operations share a lock.
 - [Layout](../src/peruse/layout.py) wraps grapheme clusters by cell width. A position is a section, block and Unicode character offset. The database, annotations and jump history use these coordinates independently of the current window size.
 - [Reading](../src/peruse/reading.py) composes a page or spread, overlays highlights and matches, and works with the [picture viewer](../src/peruse/pictures.py). The [screen](../src/peruse/screen.py) renders changed rows. The [terminal adapter](../src/peruse/terminal.py) owns raw input, the alternate screen and cleanup.
+- [Paper](../src/peruse/paper.py) estimates a readable scale, finds breaks between lines and adapts paper colors. [Document geometry](../src/peruse/formats/doc_geometry.py) maps between source positions and normalized rectangles on the rotated page. Detailed glyph coordinates are loaded on demand. Explicit [OCR](../src/peruse/ocr.py) adds a temporary text layer to the open book.
 - [The controller](../src/peruse/app.py) routes keys to the reader, library or a temporary panel. [The command catalog](../src/peruse/commands.py) powers the command finder. Update both when introducing a key.
 - [The library](../src/peruse/library.py) keeps a SQLite index. Scanning and searching run outside the terminal input loop. Format metadata readers should stay cheap and avoid invoking external converters.
 

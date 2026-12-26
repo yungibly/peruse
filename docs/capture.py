@@ -11,6 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from atlas import atlas
+from press import press
 
 from peruse.library import Library
 from peruse.model import Position
@@ -95,7 +96,7 @@ def exercise(home, dest, binary=None):
         peek("wait", "At nine minutes")
         capture("reading", "The Night Ferry", "pears")
         peek("press", "Enter")
-        capture("footnote", "Our school", "teaching my brother")
+        capture("footnote", "Our school", "brother.[1]")
         peek("resize", "31x11")
         capture("footnote-small", "[1]", "Our school")
         peek("resize", "86x24")
@@ -196,6 +197,22 @@ def exercise(home, dest, binary=None):
         if "images:" in peek("look"):
             raise AssertionError("Forced character art should not send image data")
         exit_reader()
+
+        story = home / "The spare key.pdf"
+        press(story)
+        for name, mode in (("paper", []), ("daylight", ["--light"])):
+            start(story, mode=mode, size="92x27")
+            peek("wait", "1 / 2")
+            capture(name, "1 / 2", "images:")
+            if name == "paper":
+                peek("do", "press:/", "type:station", "wait:Tab list")
+                capture("paper-search", "Tab list", "station", "images:")
+                peek("press", "Enter", "v", "Right")
+                capture("paper-select", "highlight", "images:")
+                peek("press", "Enter", "B")
+                capture("paper-marks", "Highlight")
+                peek("press", "Esc", "u", "Home")
+            exit_reader()
     finally:
         subprocess.run(["tuipeek", "-n", session, "stop"], check=False)
 

@@ -10,7 +10,9 @@ Peruse saves your position periodically and when you leave a book. A plain `peru
 
 On the first open, Peruse looks for the EPUB start-of-text landmark or guide. It can also recognize the opening of many Project Gutenberg books and separate a trailing license from reading progress. **Home** goes to the front, **J** to the start of the text. You can still search the whole file, browse the contents and read the license from the completion menu.
 
-Some illustrated editions include the captions but omit the plates. When Peruse can identify these detached captions, it puts them in **Illustration captions** in the contents. Follow a caption with **Enter** to return to the relevant passage. Actual illustrations remain available.
+Some illustrated editions include the captions but omit the plates. When Peruse can identify these detached captions, it puts them in **Illustration captions** in the contents. Follow a caption with **Enter** to return to the relevant passage. For books with a separate gallery after the ending, such as the illustrated Gutenberg edition of *The Raven*, choose **View illustrations** when you finish. The pictures are also available from **P**.
+
+Press **t** then **/** to filter the contents. Searching for `Chapter 32` or `32` uses the same chapter numbering as **g**. This works even when the book prints chapter numbers in Roman numerals.
 
 ## Getting around
 
@@ -55,7 +57,7 @@ Press **V** to bring one paragraph or stanza into focus. Use **↓ ↑** or **j 
 
 ![Search results for keeper with the selected passage in context](search.png)
 
-Press **/** and type a few words. Results begin near your current place. Use **↑ ↓** to preview a match on the page and **Tab** to switch between the page and the result list. Pictures and very short windows use the list. **Esc** cancels the preview without moving you or replacing your last search.
+Press **/** and type a few words. Results begin near your current place. Use **↑ ↓** to preview a match on the page and **Tab** to switch between the page and the result list. Standalone illustrations and very short windows use the list. **Esc** cancels the preview without moving you or replacing your last search.
 
 Press **Enter** to keep reading at a match. **n** and **N** step through the results. One **u** returns to your original passage even after visiting several matches. **/** reopens the last search so you can browse it again or type a new one.
 
@@ -63,11 +65,19 @@ Plain search ignores case, Latin accents, discretionary hyphens and differences 
 
 ### Page view and pictures
 
-In a terminal with graphics, a new PDF opens on the printed page. In a text terminal it opens on reflowed text when available. **p** switches between the two. The choice, magnification, vertical and horizontal position and night view travel with each book. Marking a book unread resets its view. A search takes you into the text layer. **u** restores the original page and zoom.
+In a graphics terminal a new PDF opens on the printed page. Peruse measures the type and tries to break between lines. **Space** moves through the page with a little overlap and skips empty bottom margins. **0** shows the full sheet, including printed page numbers. In a text terminal, Peruse opens reflowed text when available. **p** switches between the two near the same words. Each book remembers the view, position, zoom and colors. Marking it unread resets the view.
+
+![A search for station on the printed page, with the current result highlighted and another underlined](paper-search.png)
+
+When Peruse can locate the letters, searching, selecting and annotating work directly on the PDF. **/** highlights the active hit in amber and underlines nearby matches. **u** restores the original page and zoom. Some files provide text without reliable positions. In those cases, search opens the passage in text view.
+
+Plain paper follows the current Peruse theme or the terminal’s reported foreground and background. Photos and color plates usually keep their printed colors. **I** restores the original palette for diagrams, charts or pages you want to inspect exactly as printed.
 
 | On a page | Action |
 | --- | --- |
 | **w**, **0** | Fit to width, fit the whole page |
+| **W** | Return to automatic sizing on a document |
+| **I** | Switch between the original colors and automatic paper |
 | **Space**, **Backspace** | Move down or up one screen with a little overlap. At the edge, continue to the adjacent page |
 | **PgDn**, **PgUp** | Turn a whole page at any zoom |
 | **+**, **−** | Zoom in or out |
@@ -76,7 +86,11 @@ In a terminal with graphics, a new PDF opens on the printed page. In a text term
 | **s** | Hide or show the footer |
 | **O** | Recognize scanned text with local Tesseract |
 
-With a mouse, drag the paper to pan. Scroll to move vertically and hold **Ctrl** while scrolling to zoom around a point if your terminal forwards those events. Click an internal PDF link or press **Enter** to follow a visible link. External web links ask before opening a browser. **Esc** resets zoom first, then closes an illustration, returns to available text or opens the library for an image-only page.
+Drag across words to select, or right-click a word to see available actions. For keyboard selection, press **v**, move with the arrows and press **Space** to start extending the selection. **Enter** saves a highlight, **a** adds a note and **y** copies through the terminal clipboard. Saved highlights appear as gold underlines. **B** lists your marks.
+
+Drag a blank area to pan, or **Ctrl**-drag anywhere. Scroll to move vertically and hold **Ctrl** while scrolling to zoom around a point if your terminal forwards those events. Click an internal PDF link or press **Enter** to follow a visible link. External web links ask before opening a browser. **Esc** clears a match or resets manual zoom first, then closes the picture or returns to text.
+
+On a scan with no text layer, **p** asks local Tesseract to recognize the current page and opens the result in text view. **O** shows a preview with actions to read, find or copy. Recognized pages are searchable for as long as the book stays open. The source file is unchanged. After reopening a scan, recognize the page again to see its highlights. Saved quotations remain in **B**.
 
 Press **P** to see thumbnails. Arrows move between them, **PgDn** and **PgUp** move a screenful, and typing a number selects it directly. **Enter** opens the selected page. **Esc** cancels. A diamond marks a bookmarked page. Text terminals show excerpts for pages with a text layer.
 
@@ -129,7 +143,7 @@ Turning past the final page marks a book finished. Choose the next volume in ser
 
 ## Appearance
 
-**s** or **z** hides the footer. **c** cycles Terminal, Dusk, Paper and Midnight. **+** and **−** set column width, and **2** enables two columns when at least 100 cells are available. **m** shows time remaining based on your selected pace. **A** toggles automatic line scrolling.
+**s** or **z** hides the footer and gives the line back to the text. **c** cycles Terminal, Dusk, Paper and Midnight. **+** and **−** set column width, initially 74 cells where space permits. **2** enables two columns when at least 100 cells are available. **m** shows time remaining based on your selected pace. **A** toggles automatic line scrolling.
 
 Press **,** to preview these settings on the page and adjust paragraph spacing, justification, illustrations, mouse capture or pace. The time estimate can cover a book or the current chapter. The pace counts roughly two Han or kana characters per word. Use the arrow keys to make changes and **Esc** to return. **Restore defaults** asks before resetting. For one session, try `peruse --quiet --no-mouse --width 60`.
 
