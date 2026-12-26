@@ -83,6 +83,18 @@ def metadata(path: Path) -> Metadata:
         return _meta(doc, path)
 
 
+def _rotation(page: mupdf.Page) -> mupdf.Matrix:
+    # Text and page.rect include PDF /UserUnit. PyMuPDF's rotation_matrix
+    # can instead translate by the unscaled CropBox on rotated pages.
+    angle = page.rotation
+    matrix = mupdf.Matrix(angle)
+    if angle in (90, 180):
+        matrix.e = page.rect.width
+    if angle in (180, 270):
+        matrix.f = page.rect.height
+    return matrix
+
+
 @dataclass(slots=True)
 class _Line:
     group: int
@@ -121,6 +133,7 @@ def _lines(
     links = []
     if targets is not None:
         with suppress(ValueError, RuntimeError, KeyError, TypeError):
+            derotate = ~_rotation(page)
             for link in page.get_links():
                 uri = clean(link.get("uri") or "")
                 n = link.get("page", -1)
@@ -129,7 +142,7 @@ def _lines(
                     targets[uri] = Position(n)
                 elif not uri.startswith(("http://", "https://", "mailto:")):
                     continue
-                links.append((link["from"] * page.derotation_matrix, uri))
+                links.append((link["from"] * derotate, uri))
                 if page_links is not None and not (rect := link["from"] & page.rect).is_empty:
                     page_links.append(PageLink(uri, normalized(rect, page.rect)))
 
@@ -189,7 +202,7 @@ def _running(doc: mupdf.Document, headings: dict[int, str] | None = None) -> set
     for i in range(min(doc.page_count, _SAMPLE_PAGES)):
         with suppress(ValueError, RuntimeError, OverflowError):
             page = doc[i]
-            height = page.cropbox.height
+            height = (page.rect * ~_rotation(page)).height
             lines = _lines(page)
             counts.update(
                 {
@@ -459,8 +472,8 @@ def _reflow(
 
 def _illustrations(page: mupdf.Page, index: int) -> tuple[list[_Line], bool, tuple[PageRect, ...]]:
     """Retain substantial inline figures as lazy crops, without decoding pixels."""
-    bounds = page.rect
-    crop = bounds * page.derotation_matrix
+    bounds, rotation = page.rect, _rotation(page)
+    crop = bounds * ~rotation
     area = bounds.get_area()
     figures = []
     regions = {}
@@ -470,7 +483,7 @@ def _illustrations(page: mupdf.Page, index: int) -> tuple[list[_Line], bool, tup
             box = mupdf.Rect(info["bbox"]) & crop
             if box.is_empty or box.get_area() < 0.015 * area:
                 continue
-            clip = (box * page.rotation_matrix) & bounds
+            clip = (box * rotation) & bounds
             region = normalized(clip, bounds)
             if region in regions:
                 continue
@@ -487,10 +500,10 @@ def _illustrations(page: mupdf.Page, index: int) -> tuple[list[_Line], bool, tup
 
 
 def _paper(
-    page: mupdf.Page, lines: list[_Line], figures: tuple[PageRect, ...], printed: list[_Line]
+    page: mupdf.Page, lines: list[_Line], figures: tuple[PageRect, ...], margins: list[_Line]
 ) -> PageInfo:
     """Measure the physical page using the same text that survived header removal."""
-    bounds, rotation = page.rect, page.rotation_matrix
+    bounds, rotation = page.rect, _rotation(page)
     size = _body_size(lines)
     # On title pages the display title can have more characters than the
     # remaining text combined. Compare it against the smaller print below it.
@@ -504,14 +517,14 @@ def _paper(
     headings = []
     for line in lines:
         if _kind(line, size).startswith("h") or (
-            len(lines) == 1 and line.size > page.cropbox.width * 0.05
+            len(lines) == 1 and line.size > (bounds * ~rotation).width * 0.05
         ):
             box = mupdf.Rect(line.x0, line.y0, line.x1, line.y1) * rotation
             if not (box := box & bounds).is_empty:
                 headings.append(normalized(box, bounds))
     folios = []
-    for line in printed:
-        if _PAGE_NO.fullmatch(line.text) and line not in lines:
+    for line in margins:
+        if _PAGE_NO.fullmatch(line.text):
             box = mupdf.Rect(line.x0, line.y0, line.x1, line.y1) * rotation & bounds
             if not box.is_empty and box.y0 > bounds.height * 0.78:
                 folios.append(normalized(box, bounds))
@@ -525,11 +538,14 @@ def _paper(
 
 
 def _filter(lines, width, height, repeated, index):
-    prose = []
+    # Keep discarded lines in the same pass. Comparing every numeric cell
+    # against all body lines is quadratic on large tables.
+    prose, margins = [], []
     for line in lines:
         if line.margin(height) and (
             _PAGE_NO.fullmatch(line.text) or line.signature(height) in repeated
         ):
+            margins.append(line)
             continue
         # Some scientific templates centre the folio well above the trim edge.
         if (
@@ -537,9 +553,10 @@ def _filter(lines, width, height, repeated, index):
             and abs((line.x0 + line.x1) / 2 - width / 2) < width * 0.08
             and line.text.strip() == str(index + 1)
         ):
+            margins.append(line)
             continue
         prose.append(line)
-    return prose
+    return prose, margins
 
 
 def open_book(path: Path, mobi: Metadata | None = None) -> Book:
@@ -586,7 +603,8 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                     section.paper = PageInfo(figures=regions)
                 if not lines:
                     return
-                width, height = p.cropbox.width, p.cropbox.height
+                crop = p.rect * ~_rotation(p)
+                width, height = crop.width, crop.height
                 if (
                     repeated is None
                     and count >= 3
@@ -594,15 +612,15 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                     and any(line.margin(height) for line in lines)
                 ):
                     repeated = _running(doc)
-                prose = _filter(lines, width, height, repeated or (), index)
+                prose, margins = _filter(lines, width, height, repeated or (), index)
                 text = "".join(line.text for line in prose)
                 if scan and (len(text.strip()) < 8 or all(line.margin(height) for line in prose)):
                     return
                 if not prose and any(not _PAGE_NO.fullmatch(line.text) for line in lines):
-                    prose = lines
+                    prose, margins = lines, []
                 if prose and text.count("\ufffd") <= len(text) * 0.25:
                     if physical and not locating:
-                        section.paper = _paper(p, prose, regions, lines)
+                        section.paper = _paper(p, prose, regions, margins)
                     section.blocks = _reflow(
                         prose + figures, width, height, index, notes, targets, layout
                     )
@@ -628,7 +646,7 @@ def open_book(path: Path, mobi: Metadata | None = None) -> Book:
                     extract(p, index, section, layout)
                     if layout:
                         return PageText(
-                            [b.text for b in section.blocks], layout, p.rect, p.rotation_matrix
+                            [b.text for b in section.blocks], layout, p.rect, _rotation(p)
                         )
                 return None
 

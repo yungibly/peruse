@@ -286,3 +286,44 @@ async def test_queued_whole_page_turns_stop_at_prompt(app):
     ui.keys = deque(KeyPress(Keys.PageDown) for _ in range(5))
     ui.dispatch_pending()
     assert app.reader.pos.section == 1 and app.panel and len(ui.keys) == 3
+
+
+@pytest.mark.asyncio
+async def test_saved_code_block_preserves_literal_newlines(app, tmp_path):
+    path = tmp_path / "Code.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((58, 130), "First line\nSecond line\nThird line", fontname="cour")
+        page.insert_text((58, 330), "This is unrelated.")
+        doc.save(path)
+    app.open(path)
+    await settle(app)
+    press(app, "v", " ", *(["right"] * 5), "enter")
+    r = app.reader
+    assert r.marks[0].text == "First line\nSecond line\nThird line"
+    assert set(r.marked) == {(0, 0)}
+    assert len(r.page_marks()) == 6
+    press(app, "p")
+    assert all(
+        "unrelated" not in piece.text
+        for line in app.draw(80, 24).lines
+        for piece in line
+        if "mark" in piece.style
+    )
+
+
+@pytest.mark.asyncio
+async def test_open_library_mark_reveals_passage_even_after_home(app):
+    press(app, "/", *"silver")
+    await settle(app)
+    press(app, "enter", "n", "v", "enter", "home")
+    assert app.reader.picture.y == 0
+    app.retire()
+    app.start()
+    press(app, "B", "enter")
+    await settle(app)
+    r = app.reader
+    assert r.picture.y > 0 and r.marks[0].text == "silver"
+    _, top, _, bottom = r.page_marks()[0][1]
+    first, last = r.viewer.vertical.visible_cells(top, bottom, r.picture.y)
+    assert first < last

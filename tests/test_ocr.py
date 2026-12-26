@@ -156,10 +156,19 @@ async def test_explicit_ocr_search_copy_reflow_and_privacy(tmp_path, calls):
             assert r.book.sections[2].blocks[0].text == "Original printed text"
             assert recognized(r.book, 2) is None
             app.handle("escape")
-            app.open(path, Position(), reload=True)
+            quote = "Quiet harbor\nQuiet waves."
+            db.annotate(r.item.id, "highlight", Position(1), quote)
+            app.open(path, Position(1), reload=True)
             await settle(app)
-            assert app.reader.layout.scan(Position())
+            r = app.reader
+            assert r.layout.scan(Position())
+            # The second OCR paragraph must not leak into the first block
+            # of the next printed page when the overlay is absent.
+            assert r.marks[0].text == quote and not r.marked
             assert len(calls) == 3
+            app.handle("O")
+            await settle(app)
+            assert set(r.marked) == {(1, 0), (1, 1)}
         finally:
             await app.shutdown()
     assert path.read_bytes() == original

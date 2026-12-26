@@ -73,6 +73,41 @@ def test_search_and_pointer_round_trip_on_cropped_rotated_pages(tmp_path):
         book.close()
 
 
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_user_unit_preserves_cropped_text_links_and_figures(tmp_path, rotation):
+    path = tmp_path / "scaled.pdf"
+    stream = BytesIO()
+    Image.new("RGB", (40, 40), "green").save(stream, "PNG")
+    uri = "https://example.org"
+    with pymupdf.open() as doc:
+        for unit in (1, 2):
+            page = doc.new_page(width=500, height=750)
+            page.insert_text((70, 132), "Candlelight", fontsize=21)
+            page.insert_text((70, 174), "Candles and lanterns on the shore.", fontsize=11)
+            page.insert_image((124, 290, 304, 437), stream=stream.getvalue())
+            title = page.search_for("Candlelight")[0]
+            page.insert_link({"kind": pymupdf.LINK_URI, "from": title, "uri": uri})
+            page.set_cropbox(pymupdf.Rect(25, 47, 445, 694))
+            page.set_rotation(rotation)
+            doc.xref_set_key(page.xref, "UserUnit", str(unit))
+        doc.save(path)
+
+    book = open_book(path)
+    try:
+        plain, scaled = book.sections
+        (link,) = plain.page_links
+        assert scaled.page_links[0].bounds == pytest.approx(link.bounds)
+        assert any(span.href == uri for span in scaled.blocks[0].spans)
+        (title,) = book.page_boxes(Position(1), Position(1, 0, 11))
+        assert title == pytest.approx(link.bounds)
+        assert book.page_point(1, *_center(link.bounds)) == Position(1)
+        assert scaled.paper.headings[0] == pytest.approx(link.bounds)
+        assert scaled.paper.figures[0] == pytest.approx(plain.paper.figures[0])
+        assert scaled.paper.em == pytest.approx(plain.paper.em)
+    finally:
+        book.close()
+
+
 def test_figure_masks_include_small_photos_and_scans_without_decoding(tmp_path, monkeypatch):
     path = tmp_path / "illustrated.pdf"
     stream = BytesIO()
@@ -247,3 +282,22 @@ def test_glyphs_are_lazy_bounded_and_released_on_close(tmp_path, monkeypatch):
         book.page_point(0, 0, 0)
     with pytest.raises(BookError, match="closed"):
         book.page_boxes(Position(), Position(0, 0, 2))
+
+
+def test_numeric_body_cells_are_never_treated_as_folios(tmp_path):
+    path = tmp_path / "table.pdf"
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=460, height=610)
+        for row in range(15):
+            for col in range(8):
+                page.insert_text(
+                    (20 + col * 52, 80 + row * 31), str(100 + col + 8 * row), fontsize=10
+                )
+        page.insert_text((220, 590), "1", fontsize=9)
+        doc.save(path)
+    book = open_book(path)
+    try:
+        (folio,) = book.sections[0].paper.folios
+        assert folio[1] > 0.9
+    finally:
+        book.close()

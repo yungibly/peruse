@@ -108,6 +108,7 @@ class App:
                 reader.modified = modified
                 if position is not None:
                     reader.move_to(position)
+                    reader.reveal(reader.pos)
                 return reader
             except BaseException:
                 if book.close:

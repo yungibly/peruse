@@ -158,6 +158,10 @@ class Reading:
         self.marked = defaultdict(list)
         for mark in marks:
             pos = self.layout.clamp(mark.pos)
+            if self.book.page and mark.kind != "bookmark" and self.layout.scan(pos):
+                # An OCR layer belongs to this open session. Keep the quotation
+                # in B, but wait for recognition before projecting its blocks.
+                continue
             # Quote() separates adjacent source blocks by a newline. Preserve
             # that range when a later resize divides the quote differently.
             if mark.kind == "bookmark" or "\n" not in mark.text:
@@ -165,10 +169,24 @@ class Reading:
                     (mark, pos.offset, len(mark.text), True)
                 )
                 continue
-            for i, part in enumerate(mark.text.split("\n")):
-                self.marked[(pos.section, pos.block)].append((mark, pos.offset, len(part), i == 0))
+            start = 0
+            while start < len(mark.text):
+                # Verse and code can have literal newlines inside one source
+                # block. Only advance for the separators added by quote().
+                source = self.layout.block(pos).text
+                end = mark.text.find("\n", start)
+                while end >= 0 and source.startswith("\n", pos.offset + end - start):
+                    end = mark.text.find("\n", end + 1)
+                if end < 0:
+                    end = len(mark.text)
+                self.marked[(pos.section, pos.block)].append(
+                    (mark, pos.offset, end - start, start == 0)
+                )
+                if end == len(mark.text):
+                    break
+                start = end + 1
                 pos = self.layout._adjacent(pos, 1)
-                if pos is None:
+                if pos is None or self.layout.scan(pos):
                     break
 
     def tick(self, active: bool):
@@ -294,6 +312,8 @@ class Reading:
                 if a < b and c < d:
                     return
             self.match = self.match_end = None
+        if self.native_text and not self.match:
+            self.pos = Position(self.picture.index)
 
     def paper_position(self) -> Position:
         """The first words in the viewport, even after panning within a page."""
