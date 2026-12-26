@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import sys
+from collections import deque
 from contextlib import contextmanager, suppress
 
 from prompt_toolkit.input import create_input
@@ -62,11 +63,11 @@ class Terminal:
         self.drag = None
         self.timer = None
         self.retry = None
-        self.keys = asyncio.Queue()
+        self.keys = deque()
 
     def ready(self):
         for key in self.graphics.keys(self.inp.read_keys()):
-            self.keys.put_nowait(key)
+            self.keys.append(key)
         if self.inp.closed:
             self.app.running = False
         if self.timer:
@@ -76,7 +77,7 @@ class Terminal:
 
     def flush(self):
         for key in self.graphics.keys(self.inp.flush_keys(), flush=True):
-            self.keys.put_nowait(key)
+            self.keys.append(key)
             self.app.changed.set()
 
     def pointer(self, button, y, x):
@@ -95,12 +96,22 @@ class Terminal:
                 app.notify = ""
                 r.line(3 if down else -3)
             return
-        if button == 32:
+        if button in {32, 48}:
             if self.drag and r and r.picture and not app.panel:
+                if r.page_selection:
+                    if pos := r.viewer.point(r.picture, x, y):
+                        r.page_selection.extend(pos)
+                    return
                 old_x, old_y = self.drag
+                if button == 32 and self.may_select and r.begin_page_selection(old_x, old_y):
+                    app.notify = ""
+                    if pos := r.viewer.point(r.picture, x, y):
+                        r.page_selection.extend(pos)
+                    return
                 r.viewer.drag(r.picture, x - old_x, y - old_y)
+                self.may_select = False
                 self.drag = x, y
-                r.dirty = True
+                r.panned()
                 return
             if (
                 self.drag
@@ -112,7 +123,7 @@ class Terminal:
                 r.select_words(self.drag, end)
             return
         self.drag = None
-        if button not in {0, 2}:
+        if button not in {0, 2, 16}:
             return
         right = button == 2
         action = screen.clicked(y, x)
@@ -135,8 +146,16 @@ class Terminal:
             elif screen.w >= 72 and (x < 2 or x >= screen.w - 2):
                 app.handle("left" if x < 2 else "right")
         elif right and r:
-            app.help("picture")
+            if r.page_selection or r.begin_page_selection(x, y):
+                app.selection_actions()
+            else:
+                app.help("picture")
         elif r and r.picture:
+            self.may_select = button == 0
+            if r.page_selection:
+                r.page_selection = None
+                if button == 0:
+                    r.begin_page_selection(x, y)
             self.drag = x, y
 
     def dispatch(self, press):
@@ -166,6 +185,25 @@ class Terminal:
         self.remeasure = True
         self.app.changed.set()
 
+    def dispatch_pending(self):
+        press = self.keys.popleft()
+        self.dispatch(press)
+        if press.key not in {Keys.PageDown, Keys.PageUp}:
+            return
+        # Whole-page turns don't depend on intermediate viewport geometry.
+        # Render once for a burst of repeats. Never consume a prompt key.
+        r = self.app.reader
+        while (
+            r
+            and r.picture
+            and not r.picture.key
+            and self.app.running
+            and not self.app.panel
+            and self.keys
+            and self.keys[0].key == press.key
+        ):
+            self.dispatch(self.keys.popleft())
+
     def retry_graphics(self):
         if self.graphics.retry_needed and self.app.running:
             self.resized()
@@ -179,6 +217,8 @@ class Terminal:
             if self.screen is None and self.graphics.retry_needed:
                 self.retry = asyncio.get_running_loop().call_later(0.12, self.retry_graphics)
             self.remeasure = False
+        if os.name == "posix" and (query := self.graphics.color_query()):
+            self.out.write_raw(query)
         if self.app.prefs.mouse != self.mouse:
             self.mouse = self.app.prefs.mouse
             flag = "h" if self.mouse else "l"
@@ -218,13 +258,13 @@ class Terminal:
                             size = self.out.get_size()
                             if (self.screen.w, self.screen.h) != (size.columns, size.rows):
                                 self.app.changed.set()
-                        if self.app.changed.is_set() or not self.keys.empty():
+                        if self.app.changed.is_set() or self.keys:
                             self.app.changed.clear()
-                            if not self.keys.empty():
-                                self.dispatch(self.keys.get_nowait())
+                            if self.keys:
+                                self.dispatch_pending()
                             if self.app.running:
                                 self.paint()
-                            if not self.keys.empty():
+                            if self.keys:
                                 await asyncio.sleep(0)
                                 continue
                         if self.app.running:

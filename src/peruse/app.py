@@ -108,6 +108,7 @@ class App:
                 reader.modified = modified
                 if position is not None:
                     reader.move_to(position)
+                    reader.reveal(reader.pos)
                 return reader
             except BaseException:
                 if book.close:
@@ -202,6 +203,9 @@ class App:
         r = self.reader
         if r:
             r.tick(not self.panel and (r.automatic or now - self.last_input < 180))
+            if r.page_hints_until and now >= r.page_hints_until:
+                r.page_hints_until = 0
+                self.changed.set()
             if r.automatic and not self.panel and now >= r.next_step:
                 if r.after is None:
                     r.automatic = False
@@ -419,12 +423,27 @@ class App:
                             Command("pageup", "Previous illustration"),
                         ]
             elif r.layout.scan(r.pos):
-                entries = [c for c in entries if c.key != "p"]
+                entries = [
+                    Command("p", "Read scanned text", keywords="ocr tesseract")
+                    if c.key == "p"
+                    else c
+                    for c in entries
+                ]
+            if not image.key and r.book.fixed_layout:
+                entries[4:4] = [
+                    Command("W", "Automatic reading size", keywords="zoom paper smart fit"),
+                    Command("I", "Original or themed paper", keywords="ink colors printed PDF"),
+                ]
+                if r.native_text and not r.layout.scan(r.pos):
+                    entries.append(
+                        Command("v", "Select printed text", keywords="drag copy highlight")
+                    )
             entries.append(Command("tab", "Library"))
             entries += [
                 c
                 for c in commands("reader")
                 if c.key in {"t", "g", "i", "q", "s", "b", "B", ",", "/", "u", "U", "c-p"}
+                or (c.key in {"n", "N"} and r.results)
                 or (c.key == "P" and r.book.page)
                 or (c.key == "enter" and r.links)
             ]
@@ -518,7 +537,11 @@ class App:
         return out
 
     def can_preview_search(self):
-        return self.reader and not self.reader.picture and self.size[1] >= 10
+        return (
+            self.reader
+            and (not self.reader.picture or self.reader.native_text)
+            and self.size[1] >= 10
+        )
 
     def handle(self, key, paste=""):
         try:
@@ -703,7 +726,7 @@ class App:
     def selection_actions(self):
         def choose(key):
             self.dismiss()
-            if self.reader and self.reader.select is not None:
+            if self.reader and (self.reader.select is not None or self.reader.page_selection):
                 self.key(key)
             else:
                 self.say("Selection no longer fits. Select the passage again.")
@@ -725,11 +748,27 @@ class App:
 
     def reader_key(self, key):
         r, t = self.reader, self.tools
-        if r.select is not None:
+        if r.select is not None or r.page_selection:
             if key in {"up", "down", "j", "k", "left", "right", "h", "l", "w", " "}:
                 r.fixed_selection = None
             if key in {"escape", "v", "q"}:
                 r.select = r.anchor = None
+                r.page_selection = None
+            elif r.page_selection and key in {
+                "up",
+                "k",
+                "down",
+                "j",
+                "left",
+                "h",
+                "right",
+                "l",
+                "w",
+                " ",
+            }:
+                r.page_selection.move(r.book, key)
+                if boxes := r.page_selection.boxes(r.book):
+                    r.picture.reveal = boxes[0]
             elif key in {"up", "k", "down", "j"}:
                 r.select = min(
                     len(r.rows) - 1, max(0, r.select + (1 if key in {"down", "j"} else -1))
@@ -754,13 +793,14 @@ class App:
                 encoded = base64.b64encode(r.quote()[1].encode()).decode()
                 self.output += "\033]52;c;" + encoded + "\a"
                 r.select = r.anchor = None
+                r.page_selection = None
                 self.say("Sent selection to terminal clipboard")
             return
         r.try_original = False
-        if r.picture and self.picture_key(key):
-            return
         if key == "escape" and r.match:
             r.match = None
+            return
+        if r.picture and self.picture_key(key):
             return
         if (key == "V" or (key == "escape" and r.focus is not None)) and not r.picture:
             r.toggle_focus()
@@ -871,7 +911,7 @@ class App:
     def picture_key(self, key):
         r = self.reader
         image = r.picture
-        if key == "escape" and (image.zoom != 1 or image.fits_width):
+        if key == "escape" and not image.adaptive and (image.zoom != 1 or image.fits_width):
             key = "0"
         if key == "enter" and (index := r.plate_index) is not None:
             r.hide_picture()
@@ -880,17 +920,36 @@ class App:
             if image.key or not r.layout.scan(r.pos):
                 r.hide_picture()
             elif key == "p":
-                self.tools.recognize()
+                self.tools.recognize(read=True)
             else:
                 self.reader_key("tab")
-        elif key in {"+", "=", "-", "0", "w", "D"}:
+        elif key == "v" and not image.key and r.book.fixed_layout:
+            if not r.begin_page_selection():
+                self.say(
+                    "No selectable text here   O to recognize text"
+                    if r.layout.scan(r.pos)
+                    else "Press p to select in text view"
+                )
+        elif key in {"+", "=", "-", "0", "w", "D"} or (
+            key in {"W", "I"} and not image.key and r.book.fixed_layout
+        ):
+            if key == "D" and r.viewer.dark_paper:
+                key = "I"
+            anchor = r.paper_position() if key in {"w", "W"} and image.zoom > 1 else None
             image.adjust(key)
+            if key not in {"I", "D"}:
+                if r.match:
+                    r.reveal(r.match[0])
+                elif anchor and (anchor.block or anchor.offset):
+                    r.reveal(anchor)
+                if key in {"w", "0"}:
+                    r.page_hints_until = None
             r.dirty = True
         elif key in {" ", "backspace", "c-d", "c-u", "pagedown", "pageup", "c-f", "c-b"}:
             direction = 1 if key in {" ", "c-d", "pagedown", "c-f"} else -1
             continuous = key in {" ", "backspace", "c-d", "c-u"}
             if continuous and image.pan_page(direction):
-                r.dirty = True
+                r.panned()
             elif image.key and not continuous and r.plate_index is not None:
                 self.adjacent_plate(direction)
             elif image.key:
@@ -904,12 +963,12 @@ class App:
             if vertical and zoomed and r.viewer.can_pan_y:
                 before = image.y
                 image.adjust(key)
-                r.dirty = True
+                r.panned()
                 if before == image.y and not image.key:
                     self.turn(direction, continuous=True)
             elif not vertical and zoomed and r.viewer.can_pan_x:
                 image.adjust(key)
-                r.dirty = True
+                r.panned()
             elif image.key and not vertical and r.plate_index is not None:
                 self.adjacent_plate(direction)
             elif not image.key:
@@ -936,6 +995,6 @@ class App:
             continuous
             and direction < 0
             and (image := self.reader.picture)
-            and (image.fits_width or image.zoom > 1)
+            and (image.fits_width or image.adaptive or image.zoom > 1)
         ):
             image.y = 1.0

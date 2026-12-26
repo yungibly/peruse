@@ -10,6 +10,7 @@ import threading
 import webbrowser
 from collections.abc import Sequence
 from copy import copy
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -85,6 +86,16 @@ class ReadTools:
         data.append(str(item.path))
         self.app.message(meta.title, "\n\n".join(filter(None, data)))
 
+    def chapters(self):
+        r = self.r
+        return [
+            e
+            for e in r.toc
+            if (not r.book.start or e.pos >= r.book.start)
+            and (not r.book.backmatter or e.pos < r.book.backmatter)
+            and (not r.book.illustrations or e.pos < r.book.illustrations)
+        ] or r.toc
+
     def contents(self):
         r = self.r
 
@@ -93,6 +104,9 @@ class ReadTools:
                 r.move_to(pos, True)
                 self.app.panel = None
 
+        chapters = (
+            {entry.pos: i for i, entry in enumerate(self.chapters(), 1)} if not r.book.page else {}
+        )
         options = [
             Choice(
                 r.chapter_title(index),
@@ -100,6 +114,7 @@ class ReadTools:
                 right=location(r, e.pos),
                 level=e.depth,
                 keywords=e.title,
+                chapter=chapters.get(e.pos),
             )
             for index, e in enumerate(r.toc)
         ]
@@ -144,12 +159,7 @@ class ReadTools:
     def go(self):
         r = self.r
         noun = "Page" if r.book.page else "Chapter"
-        chapters = [
-            e
-            for e in r.toc
-            if (not r.book.start or e.pos >= r.book.start)
-            and (not r.book.backmatter or e.pos < r.book.backmatter)
-        ] or r.toc
+        chapters = self.chapters()
         count = len(r.book.sections) if r.book.page else len(chapters)
 
         def seek(value):
@@ -252,7 +262,7 @@ class ReadTools:
             self.pending = False
             p.entries = Results(results, r, query)
             p.message = "No matches"
-            p.index = results.nearest(r.pos)
+            p.index = results.nearest(r.paper_position())
             if p.selected:
                 self.found(p.current())
 
@@ -260,27 +270,31 @@ class ReadTools:
 
     def draw_search(self, out):
         panel, reader = self.app.panel, self.r
+        native = reader.native_text
+        # Preview without changing the cached page position, selection or
+        # history. A real shorter viewport keeps the search field off the image.
+        reader = copy(reader)
+        reader.visited, reader._stops = [], {}
+        reader.focus = reader.page_selection = None
+        reader.select = None
+        if native:
+            reader.page_view = copy(reader.page_view)
+            reader.picture = copy(reader.picture)
+            reader.prefs = replace(reader.prefs, footer=False)
         if panel.entries:
-            # A preview and its resize should leave the saved position and
-            # the page history of the current session untouched.
             hit = panel.entries.hits[panel.index]
-            reader = copy(reader)
-            reader.visited, reader._stops = [], {}
-            reader.focus = None
+            reader.result, reader.results = panel.index, panel.entries.hits
             self.place_hit(reader, hit, remember=False)
-            # Lay out a real shorter page so that images or blank blocks
-            # cannot push a match behind the search field.
-            page = Screen(out.w, out.h - 2, out.theme, out.plain)
-            reader.draw(page)
+        elif reader.match and panel.field.value.strip():
+            reader.match = None
+        if panel.entries or native:
+            page = Screen(out.w, out.h if native else out.h - 2, out.theme, out.plain)
+            reader.draw(page, reserve_message=native)
             out.lines[: page.h] = page.lines
             out.graphics = page.graphics
         else:
-            if reader.match and panel.field.value.strip():
-                reader = copy(reader)
-                reader.visited, reader._stops = [], {}
-                reader.match = None
             reader.draw(out)
-        panel.find_bar(out, self.app.prefs.width)
+        panel.find_bar(out, self.app.prefs.width, native=native)
 
     def found(self, i):
         if self.pending and self.app.panel and self.app.panel.tag == "search":
@@ -301,6 +315,13 @@ class ReadTools:
 
     @staticmethod
     def place_hit(r, hit, remember):
+        if r.native_text and r.book.page_boxes(hit.pos, hit.end):
+            r.move_to(hit.pos, remember)
+            r.page_view.mode = "page"
+            r.match = hit.pos, hit.length
+            r.match_end = hit.end
+            r.reveal(hit.pos)
+            return
         start = r.layout.move(hit.pos, -min(3, r.height // 4))
         # Context may be a previous scanned page or an illustration that
         # takes the entire remaining column. Keep the match visible.
@@ -416,12 +437,17 @@ class ReadTools:
         if (index := r.plate_index) is not None:
             plate = r.plates[index]
             pos, text = plate.pos, plate.caption
-        elif r.picture and not r.picture.key:
+        elif (
+            r.picture
+            and not r.picture.key
+            and not r.page_selection
+            and (kind == "bookmark" or not r.match)
+        ):
             pos = Position(r.picture.index)
             text = f"Page {r.picture.index + 1}"
             if r.chapter != text:
                 text = f"{r.chapter} · {text}"
-        elif r.match and r.select is None:
+        elif r.match and r.select is None and not r.page_selection:
             hit = r.results[r.result]
             pos = hit.pos
             text, _ = hit.context(r.book)
@@ -444,6 +470,7 @@ class ReadTools:
             self.last_mark = mark.id
             self._reload_marks()
             r.anchor = r.select = None
+            r.page_selection = None
             self.app.say(f"{kind.capitalize()} saved   B to view")
 
         if kind == "note":
@@ -461,6 +488,13 @@ class ReadTools:
                 return
             if self.r and self.r.item.id == a.book_id:
                 self.r.move_to(a.pos, True)
+                if (
+                    self.r.native_text
+                    and a.kind != "bookmark"
+                    and not self.r.reveal(self.r.pos)
+                    and self.r.layout.scan(self.r.pos)
+                ):
+                    self.app.say("Scanned page   O to recognize text again")
                 self.app.panel = None
             else:
                 if item := books.get(a.book_id):
@@ -581,7 +615,7 @@ class ReadTools:
                 "Dictionary", query, initial, placeholder="Look up a word", verb="look up"
             )
 
-    def background(self, title, command, raster=None):
+    def background(self, title, command, raster=None, finish=None):
         self.app.message(title, "Working…")
         p = self.app.panel
 
@@ -617,9 +651,13 @@ class ReadTools:
                         except ProcessLookupError:
                             pass
                     await asyncio.gather(task, return_exceptions=True)
+                if self.app.panel is not p or not self.app.running:
+                    return
                 if raster and proc.returncode:
                     raise BookError("Tesseract could not read this page. Check its language data.")
-                if raster:
+                if finish:
+                    finish(p, output)
+                elif raster:
                     p.body = (
                         "\n\n".join(clean(b) for b in output.split("\n\n")).strip()
                         or "No text found."
@@ -637,20 +675,78 @@ class ReadTools:
 
         self.app.run_task(run())
 
-    def recognize(self):
-        if not shutil.which("tesseract"):
-            self.app.message("Scan to text", "Install Tesseract OCR to recognize scanned pages.")
-            return
+    def recognize(self, *, read=False):
+        import base64
+
+        from .layout import Layout
+        from .ocr import attach, parse, recognized
+
         r = self.r
         picture = r.picture or Picture(r.pos.section)
         if not picture.key and not r.book.page:
             self.app.say("Open a picture or a scanned page first")
             return
 
-        def recognize():
-            image = r.book.image(picture.key) if picture.key else r.book.page(picture.index, 1800)
+        index = picture.index
+        cached = recognized(r.book, index) if not picture.key else None
+        scanned = not picture.key and r.layout.scan(Position(index))
+
+        def read_text():
+            self.app.dismiss()
+            r.hide_picture()
+            r.move_to(Position(index), text=True)
+            self.app.suggest([("p", "page"), ("/", "find"), ("v", "select")])
+
+        def search():
+            self.app.dismiss()
+            self.search()
+
+        def show(panel, scan):
+            if not scan.blocks:
+                panel.body = "No text found."
+                return
+            # Keep a publisher's existing layer and inline images intact.
+            if scanned:
+                attach(r.book, index, scan)
+                old = r.layout
+                r.layout = Layout(r.book, old.width, old.compact, verse_margin=old.verse_margin)
+                r._clear_pages()
+                r.set_marks(r.marks)
+                r.results, r.query, r.result = [], "", -1
+                r.match = r.match_end = None
+            if read and (cached or scanned):
+                read_text()
+                return
+            panel.body = scan.text
+
+            def copy_page():
+                encoded = base64.b64encode(panel.body.encode()).decode()
+                self.app.output += "\033]52;c;" + encoded + "\a"
+                self.app.say("Sent page text to terminal clipboard")
+
+            panel.actions = {"y": copy_page}
+            panel.footer = [("y", "copy"), ("Esc", "back")]
+            if cached or scanned:
+                panel.actions.update({"enter": read_text, "p": read_text, "/": search})
+                panel.footer[:0] = [("Enter", "read"), ("/", "find")]
+
+        if cached:
+            self.app.message("Recognized text", cached.text)
+            show(self.app.panel, cached)
+            return
+        if not shutil.which("tesseract"):
+            self.app.message("Scan to text", "Install Tesseract OCR to recognize scanned pages.")
+            return
+
+        def raster():
+            image = r.book.image(picture.key) if picture.key else r.book.page(index, 1800)
             buf = io.BytesIO()
             image.save(buf, format="PNG")
             return buf.getvalue()
 
-        self.background("Recognized text", ["tesseract", "stdin", "stdout"], recognize)
+        self.background(
+            "Recognized text",
+            ["tesseract", "stdin", "stdout", "tsv"],
+            raster,
+            lambda panel, output: show(panel, parse(output, index)),
+        )

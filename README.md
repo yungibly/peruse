@@ -51,11 +51,17 @@ Peruse uses your terminal colors and centers one column of text. The chapter and
 
 New EPUBs open at the start of the text when the book identifies it. **Home** takes you to the very front and **J** brings you back to the text. On a wide screen, try **2** for facing pages. For an estimate of time left, press **m**.
 
-## Illustrated reading
+## Reading a PDF
 
-![An illustrated PDF in Peruse with a small page counter and shortcuts](docs/pdf.png)
+![The original two-column page of The spare key, set against the terminal background](docs/paper.png)
 
-Open a PDF in Kitty, Ghostty, WezTerm or iTerm2 to see the printed page. Press **w** to fill the width, then **Space** to read down the page a screen at a time. **D** switches to dark paper. Peruse remembers the view for each book.
+In Kitty, Ghostty, WezTerm or iTerm2, open a PDF and press **Space**. Peruse sizes the type for your screen, keeps the printed layout and matches plain paper to your terminal when it can read its colors. Color plates open whole. Press **s** to hide the page number.
+
+Use **/** to find a phrase on the page. Drag over words or press **v** to select them, then **Enter** to highlight, **a** to annotate or **y** to copy. **p** switches to reflowed text near the same passage.
+
+For a closer look, **w** fills the width. **0** fits the entire page and **I** shows the original colors. **W** restores automatic sizing. Each book remembers its own view.
+
+## Illustrated books
 
 Press **P** for a visual index. Click a page or type its number and press **Enter**. In an illustrated EPUB, browse the pictures with **← →** and press **Esc** to return to the passage you left.
 

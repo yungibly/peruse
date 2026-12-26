@@ -9,13 +9,14 @@ from prompt_toolkit.input.vt100_parser import Vt100Parser
 from prompt_toolkit.keys import Keys
 
 from peruse import graphics
-from peruse.graphics import Graphics, cell_size, protocol, supports_images
+from peruse.graphics import Graphics, cell_size, protocol, supports_images, terminal_colors
 
 
 @pytest.fixture(autouse=True)
 def terminal(monkeypatch):
     for name in ("NO_COLOR", "TERM_PROGRAM", "KITTY_WINDOW_ID", "STY", "TMUX", "PERUSE_GRAPHICS"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("COLORFGBG", raising=False)
     monkeypatch.setenv("TERM", "xterm-256color")
 
 
@@ -51,7 +52,10 @@ def answer(query, result="OK"):
 def test_known_terminals_skip_image_query(monkeypatch, name, value, expected):
     monkeypatch.setenv(name, value)
     assert protocol() == expected and supports_images()
-    assert Graphics().probe(-1, first=True) == "\x1b[16t"
+    session = Graphics()
+    assert session.probe(-1, first=True) == "\x1b[16t"
+    assert session.color_query() == "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+    assert not session.color_query()
 
 
 def test_overrides_and_plain_terminals_do_not_probe(monkeypatch):
@@ -60,14 +64,84 @@ def test_overrides_and_plain_terminals_do_not_probe(monkeypatch):
         monkeypatch.setenv("PERUSE_GRAPHICS", method)
         assert protocol() == method
         assert not Graphics().probe(-1, first=True)
+        assert not Graphics().color_query()
     monkeypatch.delenv("PERUSE_GRAPHICS")
     monkeypatch.setenv("STY", "screen")
     assert protocol() == "ansi" and not Graphics().probe(-1, first=True)
+    assert not Graphics().color_query()
     monkeypatch.delenv("STY")
     monkeypatch.setenv("NO_COLOR", "1")
     assert protocol() == "mono" and not Graphics().probe(-1, first=True)
+    assert not Graphics().color_query()
     monkeypatch.setenv("PERUSE_GRAPHICS", "kitty")
     assert protocol() == "kitty"
+    assert not Graphics().color_query()
+
+
+def test_color_and_cell_replies_interleaved_with_typing(monkeypatch):
+    monkeypatch.setenv("TERM_PROGRAM", "ghostty")
+    session = Graphics()
+    with session.active():
+        session.probe(-1, first=True)
+        session.color_query()
+        assert not send(session, "\x1b]11;rgb:16", "16/1818/1d1d\x1b", "\\")
+        assert terminal_colors() is None
+        keys = send(session, "a\x1b", "\x1b[6;20;10t", "\x1b]10;RGB:d8d8/db", "db/e2e2\x07\x1b[Aq")
+        assert [k.key for k in keys] == ["a", Keys.Escape, Keys.Up, "q"]
+        assert cell_size() == (10, 20)
+        assert terminal_colors() == ((216, 219, 226), (22, 24, 29))
+    assert terminal_colors() is None
+
+
+def test_color_queries_follow_confirmation_through_tmux(monkeypatch):
+    monkeypatch.setenv("TMUX", "/tmp/tmux,22,0")
+    session = Graphics()
+    with session.active():
+        query = session.probe(-1, first=True)
+        assert not session.color_query()
+        assert not send(session, answer(query))
+        # tmux handles color requests directly, unlike the image query.
+        assert session.color_query() == "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+        assert not send(session, "\x1b]10;rgb:0/7f/FFF\x07\x1b]11;rgb:1/ff/abc\x1b\\")
+        assert terminal_colors() == ((0, 127, 255), (17, 255, 171))
+        assert not session.color_query()
+
+
+def test_only_outstanding_color_replies_are_consumed(monkeypatch):
+    session = Graphics()
+    with session.active():
+        session.probe(-1, first=True)
+        assert not session.color_query()
+        reply = "\x1b]11;rgb:a/b/c\x07"
+        assert "".join(k.data for k in send(session, reply)) == reply
+        monkeypatch.setenv("PERUSE_GRAPHICS", "kitty")
+        assert session.color_query()
+        (key,) = send(session, f"\x1b[200~{reply}\x1b[201~")
+        assert key.key == Keys.BracketedPaste and key.data == reply
+        assert not session.colors
+        incomplete = "\x1b]10;rgb:f"
+        assert "".join(k.data for k in send(session, incomplete)) == incomplete
+        assert not send(session, reply)
+        assert "".join(k.data for k in send(session, reply)) == reply
+        assert [k.key for k in send(session, "q\x1b")] == ["q", Keys.Escape]
+
+
+@pytest.mark.parametrize(
+    "hint,light",
+    [("15;0", False), ("0;default;7", True), ("0;15", True), ("0;231", True), ("7;235", False)],
+)
+def test_color_hint_until_real_responses_arrive(monkeypatch, hint, light):
+    monkeypatch.setenv("COLORFGBG", hint)
+    monkeypatch.setenv("PERUSE_GRAPHICS", "iterm")
+    session = Graphics()
+    with session.active():
+        session.color_query()
+        fg, bg = terminal_colors()
+        assert (sum(bg) > sum(fg)) == light
+        assert not send(session, "\x1b]10;rgb:01/23/45\x1b\\\x1b]11;rgb:fa/c0/fe\x07")
+        assert terminal_colors() == ((1, 35, 69), (250, 192, 254))
+    monkeypatch.setenv("COLORFGBG", "0;default")
+    assert terminal_colors() is None
 
 
 def test_split_replies_preserve_typing_and_escape_and_do_not_leak_outside_session():

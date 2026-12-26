@@ -11,8 +11,10 @@ from math import ceil, floor, sqrt
 
 from PIL import Image, ImageOps
 
+from . import graphics
 from .graphics import PIXEL_PROTOCOLS, cell_size, protocol, supports_images
 from .model import Book, BookError
+from .paper import Paper, Rect, highlight, palette
 from .screen import Graphic, Piece, Screen, color_depth
 
 __all__ = [
@@ -48,6 +50,10 @@ class Picture:
     night: bool = False
     page_step: float = 0
     width_zoom: float = 1
+    adaptive: bool = False
+    original: bool = False
+    reveal: Rect | None = None
+    last_y: float = 1
 
     @property
     def zoom_limit(self):
@@ -56,22 +62,30 @@ class Picture:
     def pan_page(self, direction: int) -> bool:
         """Move one screenful, retaining a few lines of context."""
         before = self.y
-        self.y = _unit(self.y + direction * self.page_step)
+        self.y = min(self.last_y, _unit(self.y + direction * self.page_step))
         return abs(self.y - before) > 1e-9
 
     def adjust(self, key: str):
-        if key == "D":
+        if key == "I":
+            self.original = not self.original
+            self.night = False
+        elif key == "D":
             self.night = not self.night
+            self.original = False
+        elif key == "W":
+            self.fits_width, self.adaptive, self.x, self.y = False, True, 0.5, 0.0
         elif key == "w" and not self.fits_width:
+            self.adaptive = False
             self.fits_width, self.x, self.y = True, 0.5, 0.0
             self.zoom = self.width_zoom
         elif key in {"0", "w"}:
+            self.adaptive = False
             self.fits_width, self.zoom, self.x, self.y = False, 1, 0.5, 0.5
         elif key in {"+", "=", "-"}:
             limit = self.zoom_limit
             if key != "-" and self.zoom >= limit:
                 return
-            self.fits_width = False
+            self.adaptive = self.fits_width = False
             if key == "-":
                 self.zoom = max(1, self.zoom / 1.25)
             else:
@@ -83,7 +97,7 @@ class Picture:
             self.x = _unit(self.x + delta)
         elif key in {"up", "k", "down", "j"}:
             delta = -self.step_y if key in {"k", "up"} else self.step_y
-            self.y = _unit(self.y + delta)
+            self.y = min(self.last_y, _unit(self.y + delta))
 
 
 @lru_cache(maxsize=2)
@@ -197,6 +211,20 @@ class _Axis:
             return position
         return _unit((round(position * self.overflow) - delta * self.cell) / self.overflow)
 
+    def reveal(self, position: float, start: float, end: float) -> float:
+        if not self.overflow:
+            return position
+        left = round(position * self.overflow)
+        pad = min(self.cell, self.visible / 8)
+        if left + pad <= start * self.size and end * self.size <= left + self.visible - pad:
+            return position
+        center = min((start + end) / 2 * self.size, start * self.size + self.visible / 2 - pad)
+        return _unit((center - self.visible / 2) / self.overflow)
+
+    def point(self, position: float, cell: int) -> float:
+        padding = (self.span * self.cell - self.visible) // 2
+        return ((cell + 0.5) * self.cell - padding + round(position * self.overflow)) / self.size
+
     def visible_cells(self, start: float, end: float, position: float) -> tuple[int, int]:
         padding = (self.span * self.cell - self.visible) // 2
         offset = padding - round(position * self.overflow)
@@ -221,7 +249,16 @@ def _night(image: Image.Image) -> Image.Image:
 
 
 def _render(
-    image: Image.Image, method: str, x: _Axis, y: _Axis, *, night=False, box=None
+    image: Image.Image,
+    method: str,
+    x: _Axis,
+    y: _Axis,
+    *,
+    night=False,
+    box=None,
+    paper=None,
+    ink=None,
+    marks=(),
 ) -> _Frame:
     width, height = x.span, y.span
     if method not in PIXEL_PROTOCOLS:
@@ -236,10 +273,24 @@ def _render(
     pw, ph = max(w, width * x.cell), max(h, height * y.cell)
     scale = min(1, sqrt(_MAX_PIXELS / (pw * ph)), _MAX_SIDE / max(pw, ph))
     size = max(1, int(w * scale)), max(1, int(h * scale))
+    bounds = (
+        None
+        if box is None
+        else (
+            box[0] / image.width,
+            box[1] / image.height,
+            box[2] / image.width,
+            box[3] / image.height,
+        )
+    )
     if box or size != image.size:
         image = image.resize(size, Image.Resampling.LANCZOS, box=box, reducing_gap=2)
-    if night:
+    if ink:
+        image = paper.color(image, ink, bounds)
+    elif night:
         image = _night(image)
+    if marks:
+        image = highlight(image, marks, bounds, ink.dark if ink else night)
     # A partial terminal cell needs transparent padding instead of stretching
     # a narrow plate or shrinking the page by a whole row.
     canvas = max(1, int(pw * scale)), max(1, int(ph * scale))
@@ -275,6 +326,9 @@ class Viewer:
         self.key = self.view = None
         self.can_pan_x = self.can_pan_y = self.can_fit_width = False
         self.image: Image.Image | None = None
+        self.paper: Paper | None = None
+        self.dark_paper = False
+        self.ink = None
         self.preview = lru_cache(maxsize=24)(partial(self._preview, book.image))
 
     @staticmethod
@@ -344,6 +398,21 @@ class Viewer:
             out.target(self.y + row, self.x + left, right - left, action)
         return True
 
+    def point(self, picture, x, y):
+        if not self.view or not self.book.page_point:
+            return None
+        return self.book.page_point(
+            picture.index,
+            _unit(self.horizontal.point(picture.x, x - self.x)),
+            _unit(self.vertical.point(picture.y, y - self.y)),
+        )
+
+    def contains(self, picture, x, y, bounds):
+        x0, y0, x1, y1 = bounds
+        left, right = self.horizontal.visible_cells(x0, x1, picture.x)
+        top, bottom = self.vertical.visible_cells(y0, y1, picture.y)
+        return left <= x - self.x < right and top <= y - self.y < bottom
+
     def drag(self, picture: Picture, dx: int, dy: int):
         """Move the paper by the pointer's signed displacement in cells."""
         if self.view:
@@ -369,6 +438,11 @@ class Viewer:
                 raise BookError("No image available here.")
             ImageOps.exif_transpose(image, in_place=True)
             self.image = _rgb(image)
+            self.paper = None
+            if not picture.key and self.book.fixed_layout:
+                info = self.book.sections[picture.index].paper
+                if info:
+                    self.paper = Paper.inspect(self.image, info)
             self.key, self.view = key, None
         assert self.image is not None
         return self.image
@@ -376,7 +450,7 @@ class Viewer:
     def _resolution(self, picture: Picture, width: int, height: int) -> int:
         # Supersample vector pages in a few resolution bands. Zoom is relative
         # to the whole page, which can be much narrower than the screen.
-        zoom = 1 if picture.fits_width else picture.zoom
+        zoom = 1 if picture.fits_width or picture.adaptive else picture.zoom
         fit_width = width
         cached = 0
         if self.image is not None and self.key[:2] == (picture.index, picture.key):
@@ -388,7 +462,7 @@ class Viewer:
         target = next((n for n in (1536, 2048, 3072) if n >= wanted), 4096)
         return max(target, cached) if zoom > 1 else target
 
-    def draw(self, out: Screen, picture: Picture, *, footer=True):
+    def draw(self, out: Screen, picture: Picture, *, footer=True, marks=()):
         method = protocol()
         w, h = max(1, out.w - 2), max(1, out.h - int(footer))
         cw, ch = cell_size()
@@ -398,10 +472,32 @@ class Viewer:
             zoom = 1 if picture.fits_width else picture.zoom
             target = max(384, int(min(4096, w * zoom * 2)))
         image = self._load(picture, target)
+        if (
+            picture.adaptive
+            and method in PIXEL_PROTOCOLS
+            and self.paper
+            and self.paper.em
+            and h >= 16
+            and footer
+        ):
+            h -= 1  # Separate the last baseline from the counter or search field.
         fit = min(w * cw / image.width, h * ch / image.height)
         picture.width_zoom = (w * cw / image.width) / fit
+        self.ink = None
+        self.dark_paper = False
+        if method in PIXEL_PROTOCOLS and self.paper:
+            colors = graphics.terminal_colors()
+            base = palette(out.theme, colors, False)
+            self.dark_paper = bool(base and base.dark)
+            if not picture.original:
+                self.ink = palette(out.theme, colors, picture.night)
         if picture.fits_width:
             picture.zoom = picture.width_zoom
+        elif picture.adaptive:
+            picture.zoom = 1.0
+            if method in PIXEL_PROTOCOLS and self.paper and self.paper.em:
+                target_width = self.paper.width(w * cw, h * ch, ch, image.height / image.width)
+                picture.zoom = max(1, min(target_width / (image.width * fit), picture.width_zoom))
         else:
             # Restored zoom depends on the new page aspect ratio. A long
             # strip can have a perfectly readable fit width well over 12×.
@@ -411,8 +507,23 @@ class Viewer:
         y = self.vertical = _Axis(max(1, round(image.height * scale)), h, ch)
         self.can_pan_x, self.can_pan_y = x.overflow > 0, y.overflow > 0
         self.can_fit_width = picture.width_zoom > 1
+        picture.last_y = 1
+        if picture.adaptive and y.overflow and self.paper and self.paper.em:
+            picture.last_y = self.paper.last_screen(y.size, y.visible, ch)
+            picture.y = min(picture.y, picture.last_y)
+            self.can_pan_y = bool(picture.last_y)
+        if picture.reveal:
+            x0, y0, x1, y1 = picture.reveal
+            picture.x = x.reveal(picture.x, x0, x1)
+            picture.y = min(picture.last_y, y.reveal(picture.y, y0, y1))
+            picture.reveal = None
         picture.step_x, picture.step_y = x.step, y.step
+        if picture.adaptive and y.overflow:
+            picture.step_y = min(1, ch * 1.3 / y.overflow)
         picture.page_step = min(1, 0.85 * y.visible / y.overflow) if y.overflow else 0
+        if picture.adaptive and y.overflow:
+            steps = ceil(picture.last_y * y.overflow / (y.visible - min(y.visible // 5, 2 * ch)))
+            picture.page_step = picture.last_y / max(1, steps)
 
         box = source = None
         if x.overflow or y.overflow:
@@ -429,9 +540,19 @@ class Viewer:
                     (left + x.visible) * image.width / x.size,
                     (top + y.visible) * image.height / y.size,
                 )
-        tag = (method, x, y, picture.night, box)
+        tag = (method, x, y, picture.night, box, self.ink, marks)
         if tag != self.view:
             self.x, self.y = (out.w - x.span) // 2, (h - y.span) // 2
-            self.frame = _render(image, method, x, y, night=picture.night, box=box)
+            self.frame = _render(
+                image,
+                method,
+                x,
+                y,
+                night=picture.night,
+                box=box,
+                paper=self.paper,
+                ink=self.ink,
+                marks=marks,
+            )
             self.view = tag
         self.frame.place(out, self.x, self.y, source)

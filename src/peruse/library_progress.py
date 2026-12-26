@@ -35,9 +35,10 @@ class Progress:
                 offset += 1
         self._length = max(0, offset - 1)
         # Keep all source coordinates intact. A publisher's front matter
-        # precedes 0%, and a known license starts after the final text block.
+        # precedes 0%, and closing plates and licenses follow the final text.
         start = self._offset(book.start) if book.start else 0
-        stop = self._offset(book.backmatter) - 1 if book.backmatter else self._length
+        end = book.illustrations or book.backmatter
+        stop = self._offset(end) - 1 if end else self._length
         if start < stop:
             self._origin = start
             self._length = stop - start

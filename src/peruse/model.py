@@ -6,8 +6,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import regex
+
 if TYPE_CHECKING:
     from PIL.Image import Image
+
+
+# Keep ideographs and kana out of every part of a word, including the
+# middle of a run like "ABC雨が止む". \X then keeps their marks attached.
+UNSPACED = r"[\p{Han}\p{Hiragana}\p{Katakana}ーｰ]"
+_LETTER = rf"(?!{UNSPACED})(?=[\p{{L}}\p{{N}}])\X"
+_WORD = rf"(?:{_LETTER})+(?:['’](?:{_LETTER})+)*"
+SELECTABLE = regex.compile(rf"{_WORD}|(?=\S)\X")
 
 
 class BookError(Exception):
@@ -37,11 +47,23 @@ class Block:
     image: str = ""  # key for Book.image, text holds the alternative text
 
 
+# Left, top, right, bottom in fractions of the visible, rotated page.
+PageRect = tuple[float, float, float, float]
+
+
 @dataclass(slots=True)
 class PageLink:
     href: str
-    # Fractional coordinates in the visible, rotated page.
-    bounds: tuple[float, float, float, float]
+    bounds: PageRect
+
+
+@dataclass(frozen=True, slots=True)
+class PageInfo:
+    em: float = 0.0  # Body type size in units of page width, zero if unknown.
+    headings: tuple[PageRect, ...] = ()
+    figures: tuple[PageRect, ...] = ()
+    chars: int = 0
+    folios: tuple[PageRect, ...] = ()
 
 
 @dataclass(slots=True)
@@ -49,6 +71,7 @@ class Section:
     title: str
     blocks: list[Block]
     page_links: list[PageLink] = field(default_factory=list)
+    paper: PageInfo | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,3 +107,7 @@ class Book:
     backmatter: Position | None = None  # first block of an identified license
     fixed_layout: bool = False  # a physical page carries information beyond its text
     image_aliases: dict[str, str] = field(default_factory=dict)  # thumbnail key to original
+    # Map a half-open range within a section to the page, or a point back to text.
+    page_boxes: Callable[[Position, Position], list[PageRect]] | None = None
+    page_point: Callable[[int, float, float], Position | None] | None = None
+    illustrations: Position | None = None  # start of an optional run of closing plates

@@ -11,6 +11,7 @@ from .covers import Covers
 from .layout import clean
 from .library import Item, natural
 from .model import Position
+from .ocr import recognized
 from .panels import Choice, Field, Panel
 from .shelfviews import (
     BookChoice,
@@ -113,6 +114,9 @@ class Shelf:
     def excerpt(reader) -> tuple[str, str] | None:
         """Keep a few lines at the saved position without loading another page."""
         pos, book = reader.resume_pos, reader.book
+        if recognized(book, pos.section):
+            # Recognition is local to this open book. Never write it to the shelf.
+            return None
         if isinstance(book.sections, (list, tuple)):
             blocks = book.sections[pos.section].blocks
             for i in range(pos.block, min(len(blocks), pos.block + 6)):
@@ -943,13 +947,15 @@ class Shelf:
             Choice("Read again", lambda: self.again(r)),
             Choice("Stay here", self.app.dismiss),
         ]
+
+        def visit(pos):
+            r.move_to(pos, True)
+            self.app.dismiss()
+
+        if r.book.illustrations and r.pos < r.book.illustrations:
+            options.insert(1, Choice("View illustrations", lambda: visit(r.book.illustrations)))
         if r.book.backmatter and r.pos < r.book.backmatter:
-
-            def license_text():
-                r.move_to(r.book.backmatter, True)
-                self.app.dismiss()
-
-            options.append(Choice("Read license", license_text))
+            options.append(Choice("Read license", lambda: visit(r.book.backmatter)))
         if r.item.meta.series:
             series = [
                 b for b in self.db.items(sort="series") if b.meta.series == r.item.meta.series

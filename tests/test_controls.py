@@ -53,7 +53,7 @@ async def test_preferences_are_live_and_preserve_source(app):
     r = app.reader
     initial = r.pos
     view = press(app, "?", *"settings", "enter", "down", "left")
-    assert r.layout.width == 66 and r.pos == initial
+    assert r.layout.width == 72 and r.pos == initial
     assert "At nine minutes" in view.text()
     assert view.text().count("change") == 1
     assert "0%" in view.text()
@@ -72,13 +72,13 @@ async def test_preferences_are_live_and_preserve_source(app):
 async def test_footnote_leaves_reference_visible_without_affecting_page(app):
     before = app.draw(84, 24).text()
     note = press(app, "enter")
-    assert "teaching my brother.[1]" in note.text()
+    assert "teaching my brother.[1]" in " ".join(note.text().split())
     assert note.text().count("Footnote") == 1 and "Our school" in note.text()
     assert press(app, "escape").text() == before
     href = app.reader.links[0].href
     app.reader.book.notes[href] = "\n".join(f"Footnote line {i}" for i in range(50))
     note = press(app, "enter", "end")
-    assert "teaching my brother.[1]" in note.text()
+    assert "teaching my brother.[1]" in " ".join(note.text().split())
     assert "Footnote line 49" in note.text()
     assert len(note.lines) == 24
     assert press(app, "escape").text() == before
@@ -251,17 +251,17 @@ async def test_selection_menu_cannot_apply_after_selection_lost_on_resize(app):
 @pytest.mark.asyncio
 async def test_preferences_mouse_direction_and_explicit_restore(app):
     view = press(app, ",", "down")
-    for arrows, offset, value in [("← →", 0, 66), ("← →", 2, 68), ("↑ ↓", 0, 0), ("↑ ↓", 2, 1)]:
+    for arrows, offset, value in [("← →", 0, 72), ("← →", 2, 74), ("↑ ↓", 0, 0), ("↑ ↓", 2, 1)]:
         y, x = next((i, p.x) for i, row in enumerate(view.lines) for p in row if p.text == arrows)
         app.click(view.clicked(y, x + offset))
         view = app.draw(84, 24)
         assert (app.prefs.width if arrows.startswith("←") else app.panel.index) == value
     press(app, "right", "end", "left", "right")
-    assert app.prefs.width == 70 and app.panel.tag == "settings"
+    assert app.prefs.width == 76 and app.panel.tag == "settings"
     press(app, "enter", "enter")
-    assert app.prefs.width == 70 and app.panel.tag == "settings"
+    assert app.prefs.width == 76 and app.panel.tag == "settings"
     press(app, "enter", "down", "enter")
-    assert app.prefs.width == 68 and app.panel.tag == "settings"
+    assert app.prefs.width == 74 and app.panel.tag == "settings"
 
 
 @pytest.mark.asyncio
@@ -287,7 +287,7 @@ async def test_footnote_keeps_a_reference_when_smaller_page_no_longer_contains_i
         assert "[1]" in note.text()
         assert "Our school" in note.text()
         assert len(note.lines) == h and app.reader.pos == before
-    assert "teaching my brother.[1]" in press(app, "escape").text()
+    assert "teaching my brother.[1]" in " ".join(press(app, "escape").text().split())
 
 
 @pytest.mark.asyncio
@@ -323,3 +323,29 @@ async def test_reader_does_not_reuse_a_path_taken_by_another_book(app, tmp_path)
     assert "A summer storm" in view.text()
     assert app.reader.item.id != original and not app.reader.marks
     assert len(app.db.annotations(original)) == 1
+
+
+@pytest.mark.asyncio
+async def test_chapter_filter_uses_reading_order_not_percent(app):
+    options = [
+        Choice("Front matter", Position(0)),
+        Choice("Chapter XXIII", Position(23), right="32%", chapter=23),
+        Choice("Chapter XXXII", Position(32), right="49%", chapter=32),
+    ]
+    panel = Panel("Contents", "toc", entries=options)
+    for value in ("32", "Chapter 32", "chapter32", "xxxii"):
+        panel.field = Field(value)
+        assert [e.value for e in panel.options()] == [Position(32)]
+
+
+@pytest.mark.asyncio
+async def test_quiet_reclaims_footer_and_keeps_anchor(app, tmp_path):
+    file = tmp_path / "Excerpt.txt"
+    file.write_text("A long time ago a story was told. " * 230, encoding="utf8")
+    app.start(file)
+    await settle(app)
+    start, end = app.reader.pos, app.reader.after
+    press(app, "s")
+    assert app.reader.pos == start and app.reader.after > end
+    press(app, "s")
+    assert app.reader.pos == start and app.reader.after == end
